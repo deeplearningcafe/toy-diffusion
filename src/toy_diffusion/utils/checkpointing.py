@@ -17,6 +17,73 @@ PIXEL_EXPLICIT_MODULES = {
 }
 
 
+def _load_sanitized_state_dict(
+    module: nn.Module,
+    state_dict: dict[str, torch.Tensor],
+    skip_text_enc: bool = False,
+    allow_partial: bool = False,
+) -> None:
+    """
+    Loads state_dict into module with strict validation on backbone weights.
+    Only text_enc.* (when skip_text_enc=True) or PIXEL_EXPLICIT_MODULES
+    (when allow_partial=True) may be skipped.
+    """
+    target_state = module.state_dict()
+    target_map = {_normalize_param_key(k): k for k in target_state.keys()}
+    sanitized = {}
+    unexpected = []
+    mismatches = []
+
+    for k, v in state_dict.items():
+        norm_k = _normalize_param_key(k)
+        if skip_text_enc and norm_k.startswith("text_enc."):
+            continue
+        is_pixel = bool(set(norm_k.split(".")) & PIXEL_EXPLICIT_MODULES)
+        if norm_k not in target_map:
+            if not (allow_partial and is_pixel):
+                unexpected.append(k)
+            continue
+
+        real_k = target_map[norm_k]
+        target_p = target_state[real_k]
+        if target_p.shape == v.shape:
+            sanitized[real_k] = v
+        elif "x_embedder.weight" in norm_k or "conv_in.weight" in norm_k:
+            try:
+                sanitized[real_k] = adapt_patch_embed_weight(v, target_p.shape)
+                logging.info(f"Adapted '{real_k}' from {v.shape} to {target_p.shape}.")
+            except ValueError as e:
+                if allow_partial:
+                    logging.warning(f"Skipping adaptation for '{real_k}': {e}")
+                else:
+                    mismatches.append(f"{real_k}: {e}")
+        elif not (allow_partial and is_pixel):
+            mismatches.append(
+                f"{real_k}: ckpt {tuple(v.shape)} vs model {tuple(target_p.shape)}"
+            )
+
+    if mismatches:
+        raise RuntimeError(
+            "Shape mismatch(es) loading checkpoint:\n  " + "\n  ".join(mismatches)
+        )
+
+    if not allow_partial:
+        missing = [
+            k
+            for k in target_state.keys()
+            if k not in sanitized
+            and not (skip_text_enc and _normalize_param_key(k).startswith("text_enc."))
+        ]
+        if missing or unexpected:
+            raise RuntimeError(
+                "Error(s) in loading state_dict:\n"
+                f"  Missing key(s): {missing}\n"
+                f"  Unexpected key(s): {unexpected}"
+            )
+
+    module.load_state_dict(sanitized, strict=not (skip_text_enc or allow_partial))
+
+
 def _normalize_param_key(k: str) -> str:
     """Removes torch.compile wrappers and module prefixes for matching."""
     k = k.replace("_orig_mod.", "")
@@ -140,7 +207,12 @@ def save_checkpoint(
         ema_path = os.path.join(save_dir, "ema_model.safetensors")
         save_file(clean_ema_state_dict, ema_path)
 
-    torch.save(optimizer.state_dict(), os.path.join(save_dir, "optimizer.pt"))
+    opt_path = os.path.join(save_dir, "optimizer.pt")
+    if isinstance(optimizer, dict):
+        opt_state = {k: opt.state_dict() for k, opt in optimizer.items()}
+        torch.save(opt_state, opt_path)
+    else:
+        torch.save(optimizer.state_dict(), opt_path)
 
     if scheduler is not None:
         torch.save(scheduler.state_dict(), os.path.join(save_dir, "scheduler.pt"))
@@ -170,10 +242,11 @@ def save_checkpoint(
 
         # Include other serializable configuration items
         for k, v in config.items():
-            if k not in hf_config and isinstance(
-                v, (int, float, str, bool, list, dict)
-            ):
-                hf_config[k] = v
+            if k not in hf_config:
+                if isinstance(v, tuple):
+                    hf_config[k] = list(v)
+                elif isinstance(v, (int, float, str, bool, list, dict)):
+                    hf_config[k] = v
 
         config_path = os.path.join(save_dir, "config.json")
         with open(config_path, "w", encoding="utf-8") as f:
@@ -222,34 +295,17 @@ def load_from_checkpoint(
     Returns tuple of (start_epoch, config, vocab).
     """
     logging.info(f"Loading checkpoint from {checkpoint_dir}")
-
-    strict = True if (not skip_text_enc and pixel_dir is None) else False
+    allow_partial = pixel_dir is not None
     if model is not None:
         model_path = os.path.join(checkpoint_dir, "model.safetensors")
         if os.path.exists(model_path):
             state_dict = load_file(model_path)
-            target_state = model.state_dict()
-            target_map = {_normalize_param_key(k): k for k in target_state.keys()}
-            sanitized_dict = {}
-            for k, v in state_dict.items():
-                norm_k = _normalize_param_key(k)
-                if norm_k in target_map:
-                    real_k = target_map[norm_k]
-                    target_p = target_state[real_k]
-                    if target_p.shape == v.shape:
-                        sanitized_dict[real_k] = v
-                    elif "x_embedder.weight" in norm_k or "conv_in.weight" in norm_k:
-                        try:
-                            sanitized_dict[real_k] = adapt_patch_embed_weight(
-                                v, target_p.shape
-                            )
-                            logging.info(
-                                f"Adapted '{real_k}' from {v.shape} to "
-                                f"{target_p.shape}."
-                            )
-                        except ValueError as e:
-                            logging.warning(f"Skipping adaptation for '{real_k}': {e}")
-            model.load_state_dict(sanitized_dict, strict=strict)
+            _load_sanitized_state_dict(
+                model,
+                state_dict,
+                skip_text_enc=skip_text_enc,
+                allow_partial=allow_partial,
+            )
 
         if pixel_dir is not None:
             load_pixel_weights(model, pixel_dir, ema=ema)
@@ -261,26 +317,12 @@ def load_from_checkpoint(
                 ema.initialize(model)
             if ema.ema_model is not None:
                 ema_dict = load_file(ema_path)
-                ema_target = ema.ema_model.state_dict()
-                ema_map = {_normalize_param_key(k): k for k in ema_target.keys()}
-                clean_ema = {}
-                for k, v in ema_dict.items():
-                    norm_k = _normalize_param_key(k)
-                    if norm_k in ema_map:
-                        real_k = ema_map[norm_k]
-                        target_p = ema_target[real_k]
-                        if target_p.shape == v.shape:
-                            clean_ema[real_k] = v
-                        elif (
-                            "x_embedder.weight" in norm_k or "conv_in.weight" in norm_k
-                        ):
-                            try:
-                                clean_ema[real_k] = adapt_patch_embed_weight(
-                                    v, target_p.shape
-                                )
-                            except ValueError:
-                                pass
-                ema.ema_model.load_state_dict(clean_ema, strict=strict)
+                _load_sanitized_state_dict(
+                    ema.ema_model,
+                    ema_dict,
+                    skip_text_enc=skip_text_enc,
+                    allow_partial=allow_partial,
+                )
 
     if optimizer is not None:
         opt_path = os.path.join(checkpoint_dir, "optimizer.pt")
@@ -330,8 +372,9 @@ def load_pixel_weights(
     """
     logging.info(f"Loading pixel adaptation weights from: {checkpoint_dir}")
     model_path = os.path.join(checkpoint_dir, "model.safetensors")
-    if os.path.exists(model_path):
-        state_dict = load_file(model_path)
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"Checkpoint not found: {model_path}")
+    state_dict = load_file(model_path)
 
     if "model" in state_dict:
         state_dict = state_dict["model"]
@@ -365,7 +408,6 @@ def load_pixel_weights(
                     f"model {target_state[target_key].shape} vs "
                     f"ckpt {v.shape}"
                 )
-            pixel_dict[target_key] = v
 
     if not pixel_dict:
         raise KeyError(

@@ -48,6 +48,7 @@ class CFGModelWrapper:
         is_conditional=False,
         attention_mask=None,
         cfg_interval=(0.0, 1.0),
+        num_loops: int | None = None,
     ):
         self.model = model
         self.embeddings = embeddings
@@ -55,10 +56,12 @@ class CFGModelWrapper:
         self.is_conditional = is_conditional
         self.attention_mask = attention_mask
         self.cfg_interval = tuple(cfg_interval)
+        self.num_loops = num_loops
 
     def __call__(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         in_interval = self.cfg_interval[0] <= t[0].item() <= self.cfg_interval[1]
         active_cfg = self.cfg_scale if in_interval else 1.0
+        loop_kw = {"num_loops": self.num_loops} if self.num_loops is not None else {}
         if self.is_conditional and active_cfg > 1.0 and self.embeddings is not None:
             # CFG: Double the batch
             x_in = torch.cat([x] * 2)
@@ -68,6 +71,7 @@ class CFGModelWrapper:
                 t_in,
                 encoder_hidden_states=self.embeddings,
                 attention_mask=self.attention_mask,
+                **loop_kw,
             )
             out_uncond, out_cond = out.chunk(2)
             return out_uncond + active_cfg * (out_cond - out_uncond)
@@ -78,11 +82,12 @@ class CFGModelWrapper:
                 t,
                 encoder_hidden_states=self.embeddings[bs:],
                 attention_mask=self.attention_mask[bs:],
+                **loop_kw,
             )
         else:
             if isinstance(self.model, (dict, torch.nn.ModuleDict)):
-                return self.model["unet"](x, t)
-            return self.model(x, t)
+                return self.model["unet"](x, t, **loop_kw)
+            return self.model(x, t, **loop_kw)
 
     @property
     def inner_model(self):
@@ -921,6 +926,7 @@ def generate_samples(
         shape = (batch_size, *data_shape)
         x = torch.randn(shape, device=device) * noise_scale
 
+    print(f"Using {kwargs.get('num_loops', None)} num loops!")
     # 2. Model Wrapper
     model_wrapper = CFGModelWrapper(
         model,
@@ -929,6 +935,7 @@ def generate_samples(
         is_conditional=is_conditional,
         attention_mask=attention_mask,
         cfg_interval=kwargs.get("cfg_interval", (0.0, 1.0)),
+        num_loops=kwargs.get("num_loops", None),
     )
     # parse the kwargs as each func has own signature
     extra_kwargs = {

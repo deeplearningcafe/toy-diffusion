@@ -4,6 +4,33 @@ import math
 from toy_diffusion.models.edm_model import EDMPreconditioner
 from toy_diffusion.paths.scheduler import Schedule
 
+WEIGHT_SUM = 2.0
+EXPONENTIAL_RATIO = 0.5
+
+
+def deep_supervision_weights(
+    num_loops: int, weighting: str = "final_plus_mean"
+) -> list[float]:
+    """
+    Computes loop-exit loss weights (w_1, ..., w_N) rescaled to WEIGHT_SUM.
+    At N = 4 before rescaling:
+        uniform:         [1, 1, 1, 1]
+        final_plus_mean: [1/3, 1/3, 1/3, 1]
+        exponential:     [1/8, 1/4, 1/2, 1]
+    """
+    if num_loops < 2:
+        raise ValueError("deep supervision needs at least two loops")
+    if weighting == "uniform":
+        raw = [1.0] * num_loops
+    elif weighting == "final_plus_mean":
+        raw = [1.0 / (num_loops - 1)] * (num_loops - 1) + [1.0]
+    elif weighting == "exponential":
+        raw = [EXPONENTIAL_RATIO ** (num_loops - r) for r in range(1, num_loops + 1)]
+    else:
+        raise ValueError(f"unknown deep supervision weighting: {weighting!r}")
+    scale = WEIGHT_SUM / sum(raw)
+    return [w * scale for w in raw]
+
 
 def logit_normal_sample(n, device, mean=0.0, std=1.0, shift=1.0):
     """
@@ -123,6 +150,7 @@ class GeneralDiffusionLoss(nn.Module):
         is_conditional: bool = False,
         use_cfm: bool = False,
         noise_scale: float = 1.0,
+        exit_weights: list[float] | None = None,
     ):
         super().__init__()
         self.schedule = schedule
@@ -135,6 +163,9 @@ class GeneralDiffusionLoss(nn.Module):
         self.train_shift = train_shift
         self.use_cfm = use_cfm if is_conditional else False
         self.noise_scale = noise_scale
+        if exit_weights is not None and len(exit_weights) < 2:
+            raise ValueError("exit_weights needs at least two loop weights")
+        self.exit_weights = list(exit_weights) if exit_weights is not None else None
 
         self.set_conditional(is_conditional)
 
@@ -142,16 +173,30 @@ class GeneralDiffusionLoss(nn.Module):
         self.conditional = conditional
         self.model_forward = self._forward_cond if conditional else self._forward_uncond
 
-    def _forward_cond(self, model, z_t, t, prompt):
+    def _forward_cond(self, model, z_t, t, prompt, exit_loops=()):
         text_cond, attention_mask = model["text_enc"](prompt)
+        if exit_loops:
+            return model["unet"](
+                z_t,
+                t,
+                encoder_hidden_states=text_cond,
+                attention_mask=attention_mask,
+                exit_loops=exit_loops,
+            )
         return model["unet"](
-            z_t, t, encoder_hidden_states=text_cond, attention_mask=attention_mask
+            z_t,
+            t,
+            encoder_hidden_states=text_cond,
+            attention_mask=attention_mask,
         )
 
-    def _forward_uncond(self, model, z_t, t, prompt):
-        if isinstance(model, (dict, nn.ModuleDict)):
-            return model["unet"](z_t, t)
-        return model(z_t, t)
+    def _forward_uncond(self, model, z_t, t, prompt, exit_loops=()):
+        target_model = (
+            model["unet"] if isinstance(model, (dict, nn.ModuleDict)) else model
+        )
+        if exit_loops:
+            return target_model(z_t, t, exit_loops=exit_loops)
+        return target_model(z_t, t)
 
     def _compute_ot_eps(self, data: torch.Tensor, eps: torch.Tensor):
         """Runs non-compilable Optimal Transport in eager mode."""
@@ -225,28 +270,19 @@ class GeneralDiffusionLoss(nn.Module):
 
         return x_pred, eps_pred, v_pred
 
-    def _compiled_loss_step(self, model, data, eps, prompt):
-        """Full compilable loss execution pass without graph breaks."""
+    def _compute_prediction_loss(
+        self,
+        raw_pred,
+        z_t,
+        data,
+        eps,
+        t,
+        alpha,
+        sigma,
+        d_alpha,
+        d_sigma,
+    ):
         B = data.shape[0]
-        device = data.device
-
-        t = self.timestep_sampling_fn(B, device, shift=self.train_shift)
-        t_view = t.view(-1, *([1] * (data.ndim - 1)))
-
-        alpha, sigma, d_alpha, d_sigma = self.schedule.get_coefficients(t_view)
-
-        if self.noise_scale != 1.0:
-            sigma = sigma * self.noise_scale
-            d_sigma = d_sigma * self.noise_scale
-
-        if self.input_perturbation > 0.0:
-            noise_perturb = torch.randn_like(data) * self.input_perturbation
-            eps = eps + noise_perturb
-
-        z_t = alpha * data + sigma * eps
-
-        raw_pred = self.model_forward(model, z_t, t, prompt)
-
         x_pred, eps_pred, v_pred = self._solve_linear_system(
             raw_pred, z_t, alpha, sigma, d_alpha, d_sigma
         )
@@ -286,6 +322,55 @@ class GeneralDiffusionLoss(nn.Module):
             loss = loss - 0.05 * contrast_loss
 
         return torch.sum(loss) / B
+
+    def _compiled_loss_step(self, model, data, eps, prompt):
+        """Full compilable loss execution pass without graph breaks."""
+        B = data.shape[0]
+        device = data.device
+
+        t = self.timestep_sampling_fn(B, device, shift=self.train_shift)
+        t_view = t.view(-1, *([1] * (data.ndim - 1)))
+
+        alpha, sigma, d_alpha, d_sigma = self.schedule.get_coefficients(t_view)
+
+        if self.noise_scale != 1.0:
+            sigma = sigma * self.noise_scale
+            d_sigma = d_sigma * self.noise_scale
+
+        if self.input_perturbation > 0.0:
+            noise_perturb = torch.randn_like(data) * self.input_perturbation
+            eps = eps + noise_perturb
+
+        z_t = alpha * data + sigma * eps
+
+        if self.exit_weights is None:
+            raw_pred = self.model_forward(model, z_t, t, prompt)
+            return self._compute_prediction_loss(
+                raw_pred, z_t, data, eps, t, alpha, sigma, d_alpha, d_sigma
+            )
+
+        num_loops = len(self.exit_weights)
+        exit_loops = tuple(range(1, num_loops))
+        final_pred, exit_preds = self.model_forward(
+            model, z_t, t, prompt, exit_loops=exit_loops
+        )
+        total_loss = self.exit_weights[-1] * self._compute_prediction_loss(
+            final_pred, z_t, data, eps, t, alpha, sigma, d_alpha, d_sigma
+        )
+        for r, w in zip(exit_loops, self.exit_weights[:-1]):
+            exit_loss = self._compute_prediction_loss(
+                exit_preds[r],
+                z_t,
+                data,
+                eps,
+                t,
+                alpha,
+                sigma,
+                d_alpha,
+                d_sigma,
+            )
+            total_loss = total_loss + w * exit_loss
+        return total_loss
 
     def forward(self, model, x, prompt=None):
         if isinstance(x, (list, tuple)):

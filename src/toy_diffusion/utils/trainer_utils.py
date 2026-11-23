@@ -39,6 +39,7 @@ from toy_diffusion.losses import (
     EDMLoss,
     ConsistencyTrainingLoss,
     DDGANLoss,
+    deep_supervision_weights,
 )
 from toy_diffusion.paths.scheduler import LinearSchedule, DDPMSchedule, VESchedule
 
@@ -156,6 +157,10 @@ def get_model(config, device):
             activation_func=config.get("activation_func", "geglu"),
             skip_checkpointing_layers=config.get("skip_checkpointing_layers", 0),
             use_pixel_decoder=use_pixel_decoder,
+            num_loops=config.get("num_loops", 1),
+            loop_split=config.get("loop_split", None),
+            use_xsa=config.get("use_xsa", None),
+            checkpoint_attn=config.get("checkpoint_attn", None),
         ).to(device)
 
         model = (
@@ -234,6 +239,10 @@ def get_model(config, device):
                 skip_checkpointing_layers=config.get("skip_checkpointing_layers", 0),
                 use_random_drop=use_random_drop,
                 use_pixel_decoder=use_pixel_decoder,
+                num_loops=config.get("num_loops", 1),
+                loop_split=config.get("loop_split", None),
+                use_xsa=config.get("use_xsa", None),
+                checkpoint_attn=config.get("checkpoint_attn", None),
             ).to(device)
 
         model = (
@@ -327,6 +336,17 @@ def get_schedule_loss(config, model, prediction_target, device):
         weight_fn_name = config.get("weight_fn_name", default_weight_fn)
         timestep_sampling = config.get("timestep_fn", "uniform")
 
+        base_model = (
+            model["unet"]
+            if isinstance(model, (dict, nn.ModuleDict)) and "unet" in model
+            else model
+        )
+        num_loops = getattr(base_model, "num_loops", 1)
+        use_deep_sup = config.get("deep_supervision", num_loops > 1)
+        exit_weights = None
+        if num_loops > 1 and use_deep_sup:
+            weighting = config.get("deep_supervision_weighting", "final_plus_mean")
+            exit_weights = deep_supervision_weights(num_loops, weighting)
         loss_fn = GeneralDiffusionLoss(
             schedule=schedule,
             prediction_target=prediction_target,
@@ -339,6 +359,7 @@ def get_schedule_loss(config, model, prediction_target, device):
             is_conditional=config.get("is_conditional", False),
             use_cfm=config.get("use_cfm", False),
             noise_scale=config.get("noise_scale", 1.0),
+            exit_weights=exit_weights,
         )
     return schedule, loss_fn, model
 
@@ -414,10 +435,14 @@ def create_optim_scheduler(
             betas=(0.9, 0.98),
         )
     else:
+        use_fused = torch.cuda.is_available() and "cuda" in str(
+            conf.get("device", "cuda")
+        )
         optimizer = torch.optim.AdamW(
             param_groups,
             lr=conf["lr"],
             betas=(0.9, 0.98),
+            fused=use_fused,
         )
 
     scheduler = None
@@ -519,8 +544,9 @@ def load_latent_to_pixel_weights(
     checkpoint to a pixel DiT.
     """
     model_path = os.path.join(checkpoint_dir, "model.safetensors")
-    if os.path.exists(model_path):
-        state_dict = load_file(model_path)
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"Checkpoint not found: {model_path}")
+    state_dict = load_file(model_path)
 
     logging.info(f"Transferring latent priors from {checkpoint_dir}...")
 

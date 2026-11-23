@@ -30,6 +30,11 @@ from toy_diffusion.utils.checkpointing import (
     load_checkpoint_config,
     load_checkpoint_vocab,
 )
+from toy_diffusion.utils.flops import (
+    FlopTracker,
+    get_flop_estimator,
+    unwrap_model,
+)
 
 try:
     from toy_diffusion.utils.act_grad_checkpointing import (
@@ -92,11 +97,31 @@ class Trainer:
         if self.is_latents and self.vae is None:
             self.vae = get_vae(self.config, self.device, self.autocast_dtype)
 
-        # Inject vocab properties into the config before building the model
-        if self.conditional and hasattr(self.dataset, "vocab"):
-            self.config["vocab"] = self.dataset.vocab
-            self.config["max_seq_len"] = self.dataset.tiers_len[-1]
-            self.config["tiers_len"] = self.dataset.tiers_len
+        resume_dir = config.get("resume_from_checkpoint", None)
+        ckpt_cfg = {}
+        ckpt_vocab = {}
+        if resume_dir is not None:
+            ckpt_cfg = load_checkpoint_config(resume_dir)
+            ckpt_vocab = load_checkpoint_vocab(resume_dir)
+
+        # Prefer checkpoint vocab/seq-len when resuming or evaluating
+        if self.conditional:
+            if ckpt_vocab:
+                self.config["vocab"] = ckpt_vocab
+            elif hasattr(self.dataset, "vocab"):
+                self.config["vocab"] = self.dataset.vocab
+
+            if "tiers_len" in ckpt_cfg:
+                self.config["tiers_len"] = ckpt_cfg["tiers_len"]
+                self.config["max_seq_len"] = ckpt_cfg.get(
+                    "max_seq_len", ckpt_cfg["tiers_len"][-1]
+                )
+            elif "max_seq_len" in ckpt_cfg:
+                self.config["max_seq_len"] = ckpt_cfg["max_seq_len"]
+            elif hasattr(self.dataset, "tiers_len"):
+                self.config["max_seq_len"] = self.dataset.tiers_len[-1]
+                self.config["tiers_len"] = self.dataset.tiers_len
+
             if self.config.get("cross_attention_dim") is None:
                 self.config["cross_attention_dim"] = 256
 
@@ -142,8 +167,13 @@ class Trainer:
         self.ema_start_epoch = config.get("ema_start_epoch", 0)
         ema_decay = config.get("ema_decay", 0.9999)
 
-        # Initialize EMAModel without creating weights if we haven't reached start epoch
-        init_ema_now = self.use_ema_config and (self.ema_start_epoch == 0)
+        has_ema_ckpt = resume_dir is not None and os.path.exists(
+            os.path.join(resume_dir, "ema_model.safetensors")
+        )
+        # Ensure EMA weights load when resuming past ema_start_epoch
+        init_ema_now = self.use_ema_config and (
+            self.ema_start_epoch == 0 or has_ema_ckpt
+        )
         self.ema = EMAModel(
             model=self.model if init_ema_now else None,
             decay=ema_decay,
@@ -153,7 +183,6 @@ class Trainer:
         self.sample_configs = self._load_sample_configs()
 
         self.start_epoch = 0
-        resume_dir = config.get("resume_from_checkpoint", None)
         pixel_dir = config.get("pixel_dir", None)
         if resume_dir is not None:
             ignore_scheduler = self.config.get(
@@ -201,13 +230,17 @@ class Trainer:
                 if self.ema.ema_model is None:
                     self.ema.initialize(self.model)
 
-        self.patch_size = 2
-        self.num_params = 0
-        if isinstance(self.model, (dict, nn.ModuleDict)) and "unet" in self.model:
-            self.patch_size = getattr(self.model["unet"], "patch_size", 2)
-            self.num_params = self.model["unet"].get_params()
+        base_model = unwrap_model(self.model)
+        self.patch_size = getattr(base_model, "patch_size", 2)
+        if hasattr(base_model, "get_params"):
+            self.num_params = base_model.get_params()
+        elif isinstance(base_model, nn.Module):
+            self.num_params = sum(
+                p.numel() for p in base_model.parameters() if p.requires_grad
+            )
+        else:
+            self.num_params = 0
         self.peak_tflops = self.config.get("gpu_peak_tflops", 165.2)
-        # normally 8 is used but as attention is not recomputed we will use 7
         self.factor = (
             6 if not self.config.get("use_gradient_checkpointing", False) else 7
         )
@@ -242,6 +275,12 @@ class Trainer:
 
             if self.vae is not None:
                 self.vae = torch.compile(self.vae)
+
+        self.flop_estimator = get_flop_estimator(
+            self.model,
+            factor=self.factor,
+            num_params=self.num_params,
+        )
 
     def _load_sample_configs(self):
         configs = []
@@ -322,8 +361,19 @@ class Trainer:
         if not self.config.get("model_type") == "ddgan":
             self.optimizer.zero_grad(set_to_none=True)
 
-        total_images = 0
-        total_tokens = 0
+        base_model = (
+            self.model["unet"]
+            if isinstance(self.model, (dict, nn.ModuleDict)) and "unet" in self.model
+            else self.model
+        )
+        exit_weights = getattr(self.loss_fn, "exit_weights", None)
+        n_exits = len(exit_weights) if exit_weights is not None else 1
+        tracker = FlopTracker(
+            self.flop_estimator,
+            peak_tflops=self.peak_tflops,
+            patch_size=self.patch_size,
+            n_exits=n_exits,
+        )
         use_cuda = self.device == "cuda" or (
             isinstance(self.device, str) and "cuda" in self.device
         )
@@ -337,38 +387,16 @@ class Trainer:
             start_time = time.perf_counter()
 
         for step, batch in tqdm(enumerate(dataloader), total=len(dataloader)):
-            prompt_tokens = None
-            prompt_mask = None
-
             if self.conditional:
                 x, prompt_tokens, prompt_mask = batch
             else:
-                x = batch
+                x, prompt_tokens, prompt_mask = batch, None, None
 
-            # Handle batch size and image token counting
-            if isinstance(x, (list, tuple)):
-                batch_size = x[0].shape[0]
-                img_shape = x[0].shape
-            else:
-                batch_size = x.shape[0]
-                img_shape = x.shape
-
-            if len(img_shape) == 4:
-                _, _, h_dim, w_dim = img_shape
-                img_tokens = (h_dim // self.patch_size) * (w_dim // self.patch_size)
-            else:
-                img_tokens = img_shape[-1]
-
-            # Count text tokens if conditional
-            text_tokens = 0
-            if self.conditional and prompt_mask is not None:
-                text_tokens = prompt_mask.bool().sum().item()
-            elif self.conditional and prompt_tokens is not None:
-                text_tokens = prompt_tokens.numel()
-
-            batch_tokens = batch_size * img_tokens + text_tokens
-            total_images += batch_size
-            total_tokens += batch_tokens
+            tracker.update(
+                x,
+                prompt_tokens=prompt_tokens,
+                prompt_mask=prompt_mask,
+            )
 
             loss = self.train_step(batch)
             total_loss += loss.detach()
@@ -413,26 +441,8 @@ class Trainer:
             elapsed = max(t_start.elapsed_time(t_end) / 1000.0, 1e-6)
         else:
             elapsed = max(time.perf_counter() - start_time, 1e-6)
-        imgs_per_sec = total_images / elapsed
-        tokens_per_sec = total_tokens / elapsed
 
-        # factor * N_params * tokens estimate for forward + backward pass
-        model_flops = 6 * self.num_params * total_tokens
-        hardware_flops = self.factor * self.num_params * total_tokens
-
-        tflops = (model_flops / elapsed) / 1e12
-        hw_tflops = (hardware_flops / elapsed) / 1e12
-
-        mfu = (tflops / self.peak_tflops) * 100.0 if self.peak_tflops > 0 else 0.0
-        hfu = (hw_tflops / self.peak_tflops) * 100.0 if self.peak_tflops > 0 else 0.0
-
-        metrics = {
-            "imgs_per_sec": imgs_per_sec,
-            "tokens_per_sec": tokens_per_sec,
-            "tflops": tflops,
-            "mfu": mfu,
-            "hfu": hfu,
-        }
+        metrics = tracker.summarize(elapsed)
 
         return total_loss.item() / len(dataloader), metrics
 
@@ -525,7 +535,10 @@ class Trainer:
         return_traj = not self.is_latents
 
         sample_result = self.sample(
-            self.prediction_target, 16, num_steps=num_steps, return_traj=return_traj
+            self.prediction_target,
+            16,
+            num_steps=num_steps,
+            return_traj=return_traj,
         )
         torch.cuda.empty_cache()
 
@@ -555,6 +568,7 @@ class Trainer:
         filter_type="none",
         keep_ratio=1.0,
         var_timesteps=15,
+        num_loops: int | None = None,
     ):
         self.model.eval()
         torch.cuda.empty_cache()
@@ -650,11 +664,16 @@ class Trainer:
                     ddgan_steps=self.config.get("ddgan_steps", 4),
                     cfg_interval=self.config.get(
                         "cfg_interval",
-                        [0.11, 0.97] if not self.is_latents else [0.0, 1.0],
+                        [0.0, 0.90] if not self.is_latents else [0.0, 1.0],
                     ),
                     dynamic_thresholding=self.config.get(
                         "dynamic_thresholding",
                         not self.is_latents,
+                    ),
+                    num_loops=(
+                        num_loops
+                        if num_loops is not None
+                        else self.config.get("inference_num_loops", None)
                     ),
                 )
 

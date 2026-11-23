@@ -7,6 +7,7 @@ from toy_diffusion.models.layers import (
     TimeEmbeddings,
     TransformerTextAdapter,
     MultimodalRopeEmbedder,
+    MixedPrecisionRMSNorm,
     _default_rope_axes_dims,
 )
 
@@ -18,22 +19,34 @@ def _apply_multimodal_rope(
     if freqs is None:
         return x
     cos, sin = freqs
-    orig_dtype = x.dtype
     sh = x.shape
 
     # Real-valued elementwise math (fuses cleanly in TorchInductor)
-    x_pair = x.float().view(*sh[:-1], -1, 2)
+    x_pair = x.view(*sh[:-1], -1, 2)
     x0 = x_pair[..., 0]
     x1 = x_pair[..., 1]
 
-    cos = cos.unsqueeze(2).float()
-    sin = sin.unsqueeze(2).float()
+    # pre unsqueeze in forward
+    if cos.ndim == 3:
+        cos = cos.unsqueeze(2)
+        sin = sin.unsqueeze(2)
+    if cos.dtype != x.dtype:
+        cos = cos.to(x.dtype)
+        sin = sin.to(x.dtype)
 
-    out0 = (x0 * cos - x1 * sin).unsqueeze(-1)
-    out1 = (x0 * sin + x1 * cos).unsqueeze(-1)
+    out = torch.stack([x0 * cos - x1 * sin, x0 * sin + x1 * cos], dim=-1)
+    return out.reshape(sh)
 
-    out = torch.cat([out0, out1], dim=-1).reshape(sh)
-    return out.to(orig_dtype)
+
+def exclusive_self_attention(out: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """
+    XSA (Zhai, 2026): projects each token's attention output orthogonal to
+    its own value vector so attention only writes cross-token information.
+    """
+    v_hat = F.normalize(v.float(), dim=-1)
+    out_f = out.float()
+    dot = (out_f * v_hat).sum(dim=-1, keepdim=True)
+    return (out_f - dot * v_hat).to(out.dtype)
 
 
 class SwiGLUFFN(nn.Module):
@@ -48,17 +61,26 @@ class SwiGLUFFN(nn.Module):
 
 
 class MMDiTAttention(nn.Module):
-    def __init__(self, hidden_size: int, num_heads: int, eps: float = 1e-5) -> None:
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        eps: float = 1e-5,
+        use_xsa: bool = False,
+        update_text: bool = True,
+    ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.head_dim = hidden_size // num_heads
+        self.use_xsa = use_xsa
+        self.update_text = update_text
 
         self.qkv_image = nn.Linear(hidden_size, 3 * hidden_size)
         self.qkv_text = nn.Linear(hidden_size, 3 * hidden_size)
 
-        self.q_norm = nn.RMSNorm(self.head_dim, eps=eps)
-        self.k_norm = nn.RMSNorm(self.head_dim, eps=eps)
+        self.q_norm = MixedPrecisionRMSNorm(self.head_dim, eps=eps)
+        self.k_norm = MixedPrecisionRMSNorm(self.head_dim, eps=eps)
 
         self.proj_image = nn.Linear(hidden_size, hidden_size)
         self.proj_text = nn.Linear(hidden_size, hidden_size)
@@ -70,6 +92,8 @@ class MMDiTAttention(nn.Module):
         image_freqs: tuple[torch.Tensor, torch.Tensor],
         text_freqs: tuple[torch.Tensor, torch.Tensor],
         text_mask: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        text_mask_scale: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         bsz, image_len, _ = image_tokens.shape
         text_len = text_tokens.shape[1]
@@ -96,21 +120,32 @@ class MMDiTAttention(nn.Module):
         k = torch.cat([k_image, k_text], dim=1).transpose(1, 2)
         v = torch.cat([v_image, v_text], dim=1).transpose(1, 2)
 
-        image_mask = torch.ones(
-            (bsz, image_len), dtype=torch.bool, device=text_tokens.device
-        )
-        key_mask = torch.cat([image_mask, text_mask.bool()], dim=1)
-        attn_mask = key_mask[:, None, None, :]
+        if attn_mask is None and text_mask is not None:
+            image_mask = torch.ones(
+                (bsz, image_len), dtype=torch.bool, device=text_tokens.device
+            )
+            key_mask = torch.cat([image_mask, text_mask.bool()], dim=1)
+            attn_mask = key_mask[:, None, None, :]
 
+        # uses xformers instead of fa2 if mask is passed
+        # TODO: test flex attention
         out = F.scaled_dot_product_attention(
             q, k, v, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
         )
+        if self.use_xsa:
+            out = exclusive_self_attention(out, v)
         out = out.transpose(1, 2).reshape(bsz, image_len + text_len, self.hidden_size)
 
-        # Zero out masked text tokens
-        out = out * key_mask[:, :, None].to(out.dtype)
+        out_img = self.proj_image(out[:, :image_len])
+        if not self.update_text:
+            return out_img, None
 
-        return self.proj_image(out[:, :image_len]), self.proj_text(out[:, image_len:])
+        out_txt = out[:, image_len:]
+        if text_mask_scale is None and text_mask is not None:
+            text_mask_scale = text_mask[:, :, None].to(out.dtype)
+        if text_mask_scale is not None:
+            out_txt = out_txt * text_mask_scale
+        return out_img, self.proj_text(out_txt)
 
 
 class DualStreamDiTBlock(nn.Module):
@@ -122,21 +157,32 @@ class DualStreamDiTBlock(nn.Module):
         eps: float = 1e-5,
         use_skip: bool = False,
         use_checkpointing: bool = True,
+        use_xsa: bool = False,
+        checkpoint_attn: bool = False,
+        update_text: bool = True,
     ) -> None:
         super().__init__()
         self.use_skip = use_skip
         self.use_checkpointing = use_checkpointing
+        self.checkpoint_attn = checkpoint_attn
+        self.update_text = update_text
         if use_skip:
             self.skip_linear_image = nn.Linear(2 * hidden_size, hidden_size)
             self.skip_linear_text = nn.Linear(2 * hidden_size, hidden_size)
 
         # Sandwich Norm
-        self.norm1 = nn.RMSNorm(hidden_size, eps=eps)
-        self.norm2 = nn.RMSNorm(hidden_size, eps=eps)
-        self.norm3 = nn.RMSNorm(hidden_size, eps=eps)
-        self.norm4 = nn.RMSNorm(hidden_size, eps=eps)
+        self.norm1 = MixedPrecisionRMSNorm(hidden_size, eps=eps)
+        self.norm2 = MixedPrecisionRMSNorm(hidden_size, eps=eps)
+        self.norm3 = MixedPrecisionRMSNorm(hidden_size, eps=eps)
+        self.norm4 = MixedPrecisionRMSNorm(hidden_size, eps=eps)
 
-        self.attn = MMDiTAttention(hidden_size, num_heads, eps=eps)
+        self.attn = MMDiTAttention(
+            hidden_size,
+            num_heads,
+            eps=eps,
+            use_xsa=use_xsa,
+            update_text=update_text,
+        )
 
         hidden_features = int(2 / 3 * int(hidden_size * mlp_ratio))
         # Round up to next multiple of 128
@@ -163,6 +209,9 @@ class DualStreamDiTBlock(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Encapsulates skip connection calculations to checkpoint them."""
         img_out = self.skip_linear_image(torch.cat([image_tokens, skip_image], dim=-1))
+        # for last block
+        if not self.update_text:
+            return img_out, text_tokens
         txt_out = self.skip_linear_text(torch.cat([text_tokens, skip_text], dim=-1))
         return img_out, txt_out
 
@@ -175,17 +224,46 @@ class DualStreamDiTBlock(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Groups all post-attention calculations to discard intermediates."""
         image_tokens = image_tokens + self.norm3(image_attn)
-        text_tokens = text_tokens + self.norm3(text_attn)
 
         # inner sandwich norms (norm2 -> FFN -> norm4)
         image_mlp = self.norm4(self.mlp_image(self.norm2(image_tokens)))
-        text_mlp = self.norm4(self.mlp_text(self.norm2(text_tokens)))
-
         image_tokens = image_tokens + image_mlp
-        text_tokens = text_tokens + text_mlp
+
+        if self.update_text and text_attn is not None:
+            text_tokens = text_tokens + self.norm3(text_attn)
+            text_mlp = self.norm4(self.mlp_text(self.norm2(text_tokens)))
+            text_tokens = text_tokens + text_mlp
 
         # use token mask out of checkpoint as no grad tensors ignored
         return image_tokens, text_tokens
+
+    def _forward_block(
+        self,
+        image_tokens: torch.Tensor,
+        text_tokens: torch.Tensor,
+        image_freqs: tuple[torch.Tensor, torch.Tensor],
+        text_freqs: tuple[torch.Tensor, torch.Tensor],
+        text_mask: torch.Tensor,
+        attn_mask: torch.Tensor,
+        text_mask_scale: torch.Tensor,
+        skip_image: torch.Tensor = None,
+        skip_text: torch.Tensor = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Runs full block so attention/RoPE/XSA activations are freed."""
+        if self.use_skip and skip_image is not None:
+            image_tokens, text_tokens = self._run_skip(
+                image_tokens, text_tokens, skip_image, skip_text
+            )
+        image_attn, text_attn = self.attn(
+            self.norm1(image_tokens),
+            self.norm1(text_tokens),
+            image_freqs,
+            text_freqs,
+            text_mask,
+            attn_mask=attn_mask,
+            text_mask_scale=text_mask_scale,
+        )
+        return self._run_post_attn(image_tokens, text_tokens, image_attn, text_attn)
 
     def forward(
         self,
@@ -195,34 +273,77 @@ class DualStreamDiTBlock(nn.Module):
         text_freqs: tuple[torch.Tensor, torch.Tensor],
         text_mask: torch.Tensor,
         skip: tuple[torch.Tensor, torch.Tensor] = None,
+        attn_mask: torch.Tensor | None = None,
+        text_mask_scale: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.use_skip and skip is not None:
-            image_tokens, text_tokens = self._checkpoint(
-                self._run_skip,
-                image_tokens,
-                text_tokens,
-                skip[0],
-                skip[1],
+        if text_mask is not None:
+            if attn_mask is None:
+                bsz, img_len = image_tokens.shape[0], image_tokens.shape[1]
+                img_mask = torch.ones(
+                    (bsz, img_len),
+                    dtype=torch.bool,
+                    device=text_tokens.device,
+                )
+                key_mask = torch.cat([img_mask, text_mask.bool()], dim=1)
+                attn_mask = key_mask[:, None, None, :]
+            if text_mask_scale is None:
+                text_mask_scale = text_mask[:, :, None].to(text_tokens.dtype)
+
+        if self.use_checkpointing and self.checkpoint_attn:
+            if self.use_skip and skip is not None:
+                image_tokens, text_tokens = self._checkpoint(
+                    self._forward_block,
+                    image_tokens,
+                    text_tokens,
+                    image_freqs,
+                    text_freqs,
+                    text_mask,
+                    attn_mask,
+                    text_mask_scale,
+                    skip[0],
+                    skip[1],
+                )
+            else:
+                image_tokens, text_tokens = self._checkpoint(
+                    self._forward_block,
+                    image_tokens,
+                    text_tokens,
+                    image_freqs,
+                    text_freqs,
+                    text_mask,
+                    attn_mask,
+                    text_mask_scale,
+                )
+        else:
+            if self.use_skip and skip is not None:
+                image_tokens, text_tokens = self._checkpoint(
+                    self._run_skip,
+                    image_tokens,
+                    text_tokens,
+                    skip[0],
+                    skip[1],
+                )
+
+            image_attn, text_attn = self.attn(
+                self.norm1(image_tokens),
+                self.norm1(text_tokens),
+                image_freqs,
+                text_freqs,
+                text_mask,
+                attn_mask=attn_mask,
+                text_mask_scale=text_mask_scale,
             )
 
-        image_attn, text_attn = self.attn(
-            self.norm1(image_tokens),
-            self.norm1(text_tokens),
-            image_freqs,
-            text_freqs,
-            text_mask,
-        )
+            image_tokens, text_tokens = self._checkpoint(
+                self._run_post_attn,
+                image_tokens,
+                text_tokens,
+                image_attn,
+                text_attn,
+            )
 
-        image_tokens, text_tokens = self._checkpoint(
-            self._run_post_attn,
-            image_tokens,
-            text_tokens,
-            image_attn,
-            text_attn,
-        )
-
-        if text_mask is not None:
-            text_tokens = text_tokens * text_mask[:, :, None].to(text_tokens.dtype)
+        if self.update_text and text_mask_scale is not None:
+            text_tokens = text_tokens * text_mask_scale
         return image_tokens, text_tokens
 
 
@@ -380,8 +501,25 @@ class DualStreamDiT(nn.Module):
         activation_func: str = "geglu",
         skip_checkpointing_layers: int = 0,
         use_pixel_decoder: bool = False,
+        num_loops: int = 1,
+        loop_split: tuple[int, int, int] | list[int] | None = None,
+        use_xsa: bool | None = None,
+        checkpoint_attn: bool | None = None,
     ) -> None:
         super().__init__()
+        if num_loops < 1:
+            raise ValueError(f"num_loops must be >= 1, got {num_loops}")
+        if loop_split is None:
+            pre, core, post = depth // 2, 1, depth // 2
+        else:
+            if len(loop_split) != 3:
+                raise ValueError(f"loop_split must have 3 ints, got {loop_split}")
+            pre, core, post = (int(n) for n in loop_split)
+            if pre < 0 or core < 1 or post < 0:
+                raise ValueError(
+                    f"loop_split requires pre>=0, core>=1, post>=0, got {loop_split}"
+                )
+
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.patch_size = patch_size
@@ -391,6 +529,15 @@ class DualStreamDiT(nn.Module):
         # in the original i1 paper the don't use it
         self.use_rope_text_adapter = use_rope_text_adapter
         self.use_pixel_decoder = use_pixel_decoder
+        self.num_loops = int(num_loops)
+        self.loop_split = (pre, core, post)
+        if use_xsa is None:
+            use_xsa = self.num_loops > 1
+        self.use_xsa = bool(use_xsa)
+        # only used in the looped mid blocks
+        if checkpoint_attn is None:
+            checkpoint_attn = self.num_loops > 1
+        self.checkpoint_attn = bool(checkpoint_attn)
 
         def should_checkpoint(layer_idx: int) -> bool:
             return self.use_checkpointing and (
@@ -431,7 +578,7 @@ class DualStreamDiT(nn.Module):
         self.rope_embedder = MultimodalRopeEmbedder(axes_dims)
 
         # 5. Dual Stream Blocks (with Long Skip Connections)
-        num_in_blocks = depth // 2
+        # num_in_blocks = depth // 2
         in_start_idx = current_layer_idx
         self.in_blocks = nn.ModuleList(
             [
@@ -441,20 +588,42 @@ class DualStreamDiT(nn.Module):
                     mlp_ratio,
                     eps=eps,
                     use_checkpointing=should_checkpoint(in_start_idx + i),
+                    checkpoint_attn=False,
                 )
-                for i in range(num_in_blocks)
+                for i in range(pre)
             ]
         )
-        current_layer_idx += num_in_blocks
+        current_layer_idx += pre
 
-        self.mid_block = DualStreamDiTBlock(
-            hidden_size,
-            num_heads,
-            mlp_ratio,
-            eps=eps,
-            use_checkpointing=should_checkpoint(current_layer_idx),
-        )
-        current_layer_idx += 1
+        mid_start_idx = current_layer_idx
+        if core == 1:
+            self.mid_block = DualStreamDiTBlock(
+                hidden_size,
+                num_heads,
+                mlp_ratio,
+                eps=eps,
+                use_checkpointing=should_checkpoint(mid_start_idx),
+                use_xsa=self.use_xsa,
+                checkpoint_attn=self.checkpoint_attn,
+            )
+            self.mid_blocks = None
+        else:
+            self.mid_block = None
+            self.mid_blocks = nn.ModuleList(
+                [
+                    DualStreamDiTBlock(
+                        hidden_size,
+                        num_heads,
+                        mlp_ratio,
+                        eps=eps,
+                        use_checkpointing=should_checkpoint(mid_start_idx + i),
+                        use_xsa=self.use_xsa,
+                        checkpoint_attn=self.checkpoint_attn,
+                    )
+                    for i in range(core)
+                ]
+            )
+        current_layer_idx += core
 
         out_start_idx = current_layer_idx
         self.out_blocks = nn.ModuleList(
@@ -464,17 +633,20 @@ class DualStreamDiT(nn.Module):
                     num_heads,
                     mlp_ratio,
                     eps=eps,
-                    use_skip=True,
+                    use_skip=(i <= pre),
                     use_checkpointing=(
-                        should_checkpoint(out_start_idx + i) and (i < num_in_blocks)
+                        should_checkpoint(out_start_idx + i)
+                        and (i < post or self.num_loops > 1)
                     ),
+                    checkpoint_attn=False,
+                    update_text=(i < post),
                 )
-                for i in range(1, num_in_blocks + 1)
+                for i in range(1, post + 1)
             ]
         )
-        current_layer_idx += num_in_blocks
+        current_layer_idx += post
 
-        self.norm_final = nn.RMSNorm(hidden_size, eps=eps)
+        self.norm_final = MixedPrecisionRMSNorm(hidden_size, eps=eps)
 
         if self.use_pixel_decoder:
             self.pixel_decoder = LocalDecoder(
@@ -549,6 +721,59 @@ class DualStreamDiT(nn.Module):
     ) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
+    def estimate_flops(
+        self,
+        img_tokens: int,
+        text_len: int = 0,
+        num_loops: int | None = None,
+        n_exits: int = 1,
+        training: bool = True,
+    ) -> tuple[float, float]:
+        """Backward-compatible wrapper delegating to utils.flops."""
+        from toy_diffusion.utils.flops import get_flop_estimator
+
+        return get_flop_estimator(self).estimate(
+            img_tokens=img_tokens,
+            text_len=text_len,
+            num_loops=num_loops,
+            n_exits=n_exits,
+            training=training,
+        )
+
+    def _decode_state(
+        self,
+        image_tokens: torch.Tensor,
+        text_tokens: torch.Tensor,
+        image_freqs: tuple[torch.Tensor, torch.Tensor],
+        text_freqs: tuple[torch.Tensor, torch.Tensor],
+        text_mask: torch.Tensor,
+        attn_mask: torch.Tensor,
+        text_mask_scale: torch.Tensor,
+        skips: list[tuple[torch.Tensor, torch.Tensor]],
+        x: torch.Tensor,
+        bsz: int,
+        h_patches: int,
+        w_patches: int,
+        p: int,
+        H: int,
+        W: int,
+    ) -> torch.Tensor:
+        """Decodes a loop state through post-loop blocks and output head."""
+        # Read skips without mutating so all deep-supervision exits share them
+        for idx, block in enumerate(self.out_blocks):
+            skip_tensors = skips[-1 - idx] if block.use_skip else None
+            image_tokens, text_tokens = block(
+                image_tokens,
+                text_tokens,
+                image_freqs,
+                text_freqs,
+                text_mask,
+                skip=skip_tensors,
+                attn_mask=attn_mask,
+                text_mask_scale=text_mask_scale,
+            )
+        return self._decode_output(image_tokens, x, bsz, h_patches, w_patches, p, H, W)
+
     def _decode_output(
         self,
         image_tokens: torch.Tensor,
@@ -587,7 +812,7 @@ class DualStreamDiT(nn.Module):
             )
             return tokens
 
-        tokens = self.proj_out(self.norm_final(image_tokens))  # [B, H*W, p*p*C_out]
+        tokens = self.proj_out(s)  # [B, H*W, p*p*C_out]
         tokens = tokens.reshape(bsz, h_patches, w_patches, p, p, self.out_channels)
         tokens = tokens.permute(0, 5, 1, 3, 2, 4).reshape(bsz, self.out_channels, H, W)
         return tokens
@@ -598,7 +823,16 @@ class DualStreamDiT(nn.Module):
         t: torch.Tensor,
         encoder_hidden_states: torch.Tensor,
         attention_mask: torch.Tensor,
+        num_loops: int | None = None,
+        exit_loops: tuple[int, ...] = (),
     ) -> torch.Tensor:
+        n_loops = self.num_loops if num_loops is None else int(num_loops)
+        if n_loops < 1:
+            raise ValueError(f"num_loops must be >= 1, got {n_loops}")
+        exits = sorted({int(r) for r in exit_loops})
+        if any(not 1 <= r < n_loops for r in exits):
+            raise ValueError(f"exit_loops must lie in [1, {n_loops}), got {exits}")
+
         bsz, _, H, W = x.shape
         p = self.patch_size
         h_patches, w_patches = H // p, W // p
@@ -639,11 +873,24 @@ class DualStreamDiT(nn.Module):
         )
         text_tokens = torch.cat([time_token, text_tokens], dim=1)
 
+        # Cast/unsqueeze RoPE tables and build masks once for all blocks
+        act_dtype = image_tokens.dtype
+        cos = cos.to(act_dtype).unsqueeze(2)
+        sin = sin.to(act_dtype).unsqueeze(2)
+
         seq_text = text_tokens.shape[1]
         text_freqs = (cos[:, :seq_text], sin[:, :seq_text])
         image_freqs = (cos[:, seq_text:], sin[:, seq_text:])
 
+        image_mask = torch.ones(
+            (bsz, image_tokens.shape[1]), dtype=torch.bool, device=x.device
+        )
+        attn_mask = torch.cat([image_mask, text_mask], dim=1)[:, None, None, :]
+        # text attention mask on activation dtype
+        text_mask_scale = text_mask[:, :, None].to(act_dtype)
+
         skips = []
+        collect_skips = len(self.out_blocks) > 0
         for block in self.in_blocks:
             image_tokens, text_tokens = block(
                 image_tokens,
@@ -651,26 +898,67 @@ class DualStreamDiT(nn.Module):
                 image_freqs,
                 text_freqs,
                 text_mask,
+                attn_mask=attn_mask,
+                text_mask_scale=text_mask_scale,
             )
-            skips.append((image_tokens, text_tokens))
+            if collect_skips:
+                skips.append((image_tokens, text_tokens))
 
-        image_tokens, text_tokens = self.mid_block(
+        core_blocks = (
+            [self.mid_block] if self.mid_block is not None else self.mid_blocks
+        )
+        states = {}
+        for r in range(1, n_loops + 1):
+            for block in core_blocks:
+                image_tokens, text_tokens = block(
+                    image_tokens,
+                    text_tokens,
+                    image_freqs,
+                    text_freqs,
+                    text_mask,
+                    attn_mask=attn_mask,
+                    text_mask_scale=text_mask_scale,
+                )
+            if r in exits:
+                states[r] = (image_tokens, text_tokens)
+
+        out = self._decode_state(
             image_tokens,
             text_tokens,
             image_freqs,
             text_freqs,
             text_mask,
+            attn_mask,
+            text_mask_scale,
+            skips,
+            x,
+            bsz,
+            h_patches,
+            w_patches,
+            p,
+            H,
+            W,
         )
-
-        for block in self.out_blocks:
-            skip_tensors = skips.pop()
-            image_tokens, text_tokens = block(
-                image_tokens,
-                text_tokens,
+        if not exits:
+            return out
+        decoded_exits = {
+            r: self._decode_state(
+                states[r][0],
+                states[r][1],
                 image_freqs,
                 text_freqs,
                 text_mask,
-                skip=skip_tensors,
+                attn_mask,
+                text_mask_scale,
+                skips,
+                x,
+                bsz,
+                h_patches,
+                w_patches,
+                p,
+                H,
+                W,
             )
-
-        return self._decode_output(image_tokens, x, bsz, h_patches, w_patches, p, H, W)
+            for r in exits
+        }
+        return out, decoded_exits

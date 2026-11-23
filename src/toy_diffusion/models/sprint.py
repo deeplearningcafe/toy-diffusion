@@ -4,6 +4,7 @@ from toy_diffusion.models.dit import LuminaNextDit, LuminaNextDiTBlock
 from toy_diffusion.models.layers import (
     TimeEmbeddings,
     TransformerTextAdapter,
+    MixedPrecisionRMSNorm,
 )
 from toy_diffusion.models.dual_stream import (
     DualStreamDiT,
@@ -110,7 +111,7 @@ def restore_full_sequence(x_masked, ids_restore, mask_token):
     B, K, D = x_masked.shape
     N = ids_restore.shape[1]
 
-    mask_tokens = mask_token.expand(B, N - K, D)
+    mask_tokens = mask_token.to(x_masked.dtype).expand(B, N - K, D)
     x_concat = torch.cat([x_masked, mask_tokens], dim=1)
 
     index = ids_restore.unsqueeze(-1).expand(-1, -1, D)
@@ -519,9 +520,31 @@ class SprintDualStreamDiT(DualStreamDiT):
         skip_checkpointing_layers: int = 0,
         use_random_drop: bool = False,
         use_pixel_decoder: bool = False,
+        num_loops: int = 1,
+        loop_split: tuple[int, int, int] | list[int] | None = None,
+        use_xsa: bool | None = None,
+        checkpoint_attn: bool | None = None,
     ):
-        # Prevent base constructor block initialization
         nn.Module.__init__(self)
+
+        if num_loops < 1:
+            raise ValueError(f"num_loops must be >= 1, got {num_loops}")
+        if loop_split is None:
+            pre = encoder_depth
+            core = depth - encoder_depth - decoder_depth
+            post = decoder_depth
+        else:
+            if len(loop_split) != 3:
+                raise ValueError(f"loop_split must have 3 ints, got {loop_split}")
+            pre, core, post = (int(n) for n in loop_split)
+
+        mid_pre = pre - encoder_depth
+        mid_post = post - decoder_depth
+        if mid_pre < 0 or core < 1 or mid_post < 0:
+            raise ValueError(
+                "Invalid loop_split for SPRINT depths: "
+                f"mid_pre={mid_pre}, core={core}, mid_post={mid_post}"
+            )
 
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -530,7 +553,18 @@ class SprintDualStreamDiT(DualStreamDiT):
         self.use_checkpointing = use_checkpointing
         self.encoder_depth = encoder_depth
         self.decoder_depth = decoder_depth
-        self.middle_depth = depth - encoder_depth - decoder_depth
+        self.num_loops = int(num_loops)
+        self.loop_split = (pre, core, post)
+        self.mid_pre = mid_pre
+        self.core = core
+        self.mid_post = mid_post
+        self.middle_depth = mid_pre + core + mid_post
+        if use_xsa is None:
+            use_xsa = self.num_loops > 1
+        self.use_xsa = bool(use_xsa)
+        if checkpoint_attn is None:
+            checkpoint_attn = self.num_loops > 1
+        self.checkpoint_attn = bool(checkpoint_attn)
         self.drop_ratio = drop_ratio
         self.drop_target = drop_target
         self.residual_type = residual_type
@@ -596,6 +630,7 @@ class SprintDualStreamDiT(DualStreamDiT):
         # Middle blocks
         # long_skip dual stream has a mid block so layers+1
         mid_start_idx = current_layer_idx
+        core_end = self.mid_pre + self.core
         self.mid_blocks = nn.ModuleList(
             [
                 DualStreamDiTBlock(
@@ -604,6 +639,10 @@ class SprintDualStreamDiT(DualStreamDiT):
                     mlp_ratio,
                     eps=eps,
                     use_checkpointing=should_checkpoint(mid_start_idx + i),
+                    use_xsa=self.use_xsa and (self.mid_pre <= i < core_end),
+                    checkpoint_attn=(
+                        self.checkpoint_attn and (self.mid_pre <= i < core_end)
+                    ),
                 )
                 for i in range(self.middle_depth)
             ]
@@ -619,15 +658,16 @@ class SprintDualStreamDiT(DualStreamDiT):
                     num_heads,
                     mlp_ratio,
                     eps=eps,
-                    use_skip=True,
+                    use_skip=(i < self.encoder_depth),
                     use_checkpointing=should_checkpoint(out_start_idx + i),
+                    update_text=(i < self.decoder_depth - 1),
                 )
                 for i in range(self.decoder_depth)
             ]
         )
         current_layer_idx += self.decoder_depth
 
-        self.norm_final = nn.RMSNorm(hidden_size, eps=eps)
+        self.norm_final = MixedPrecisionRMSNorm(hidden_size, eps=eps)
         if self.use_pixel_decoder:
             self.pixel_decoder = LocalDecoder(
                 in_channels=in_channels,
@@ -709,13 +749,121 @@ class SprintDualStreamDiT(DualStreamDiT):
         freqs_sparse = (cos_sparse, sin_sparse)
         return tokens_sparse, freqs_sparse, ids_keep, ids_restore
 
+    def _decode_state(
+        self,
+        img_sparse: torch.Tensor,
+        txt_sparse: torch.Tensor,
+        img_freqs_sparse: tuple[torch.Tensor, torch.Tensor],
+        txt_freqs_sparse: tuple[torch.Tensor, torch.Tensor],
+        txt_mask_sparse: torch.Tensor,
+        attn_mask_sparse: torch.Tensor,
+        txt_mask_sparse_scale: torch.Tensor,
+        img_clone: torch.Tensor,
+        txt_clone: torch.Tensor,
+        img_freqs: tuple[torch.Tensor, torch.Tensor],
+        txt_freqs: tuple[torch.Tensor, torch.Tensor],
+        text_mask: torch.Tensor,
+        attn_mask: torch.Tensor,
+        text_mask_scale: torch.Tensor,
+        skips: list[tuple[torch.Tensor, torch.Tensor]],
+        img_ids_restore: torch.Tensor | None,
+        txt_ids_restore: torch.Tensor | None,
+        mask_img_3d: torch.Tensor,
+        mask_txt_3d: torch.Tensor,
+        sample_mask: torch.Tensor | None,
+        x: torch.Tensor,
+        bsz: int,
+        h_patches: int,
+        w_patches: int,
+        p: int,
+        H: int,
+        W: int,
+    ) -> torch.Tensor:
+        """Decodes sparse loop state via mid_post, fusion, and out_blocks."""
+        core_end = self.mid_pre + self.core
+        for idx in range(core_end, self.middle_depth):
+            img_sparse, txt_sparse = self.mid_blocks[idx](
+                img_sparse,
+                txt_sparse,
+                img_freqs_sparse,
+                txt_freqs_sparse,
+                txt_mask_sparse,
+                attn_mask=attn_mask_sparse,
+                text_mask_scale=txt_mask_sparse_scale,
+            )
+
+        if img_ids_restore is not None:
+            image_tokens = restore_full_sequence(
+                img_sparse, img_ids_restore, mask_img_3d
+            )
+        else:
+            image_tokens = img_sparse
+
+        if txt_ids_restore is not None:
+            text_tokens = restore_full_sequence(
+                txt_sparse, txt_ids_restore, mask_txt_3d
+            )
+        else:
+            text_tokens = txt_sparse
+
+        # Share one batch path-drop mask across all supervision exits
+        if sample_mask is not None:
+            drop_b = sample_mask[:, None, None]
+            if self.drop_target in ("image", "both"):
+                img_mask_tok = mask_img_3d.expand(
+                    bsz, image_tokens.shape[1], self.hidden_size
+                )
+                image_tokens = torch.where(drop_b, img_mask_tok, image_tokens)
+            if self.drop_target in ("text", "both"):
+                txt_mask_tok = mask_txt_3d.expand(
+                    bsz, text_tokens.shape[1], self.hidden_size
+                )
+                text_tokens = torch.where(drop_b, txt_mask_tok, text_tokens)
+
+        if self.residual_type == "concat_linear":
+            if self.drop_target in ("image", "both"):
+                image_tokens = self.renoise_linear_image(
+                    torch.cat([image_tokens, img_clone], dim=-1)
+                )
+            if self.drop_target in ("text", "both"):
+                text_tokens = self.renoise_linear_text(
+                    torch.cat([text_tokens, txt_clone], dim=-1)
+                )
+
+        # Read skips without mutating so all deep-supervision exits share
+        for idx, block in enumerate(self.out_blocks):
+            skip_tensors = (
+                skips[-1 - idx] if (block.use_skip and idx < len(skips)) else None
+            )
+            image_tokens, text_tokens = block(
+                image_tokens,
+                text_tokens,
+                img_freqs,
+                txt_freqs,
+                text_mask,
+                skip=skip_tensors,
+                attn_mask=attn_mask,
+                text_mask_scale=text_mask_scale,
+            )
+
+        return self._decode_output(image_tokens, x, bsz, h_patches, w_patches, p, H, W)
+
     def forward(
         self,
         x: torch.Tensor,
         t: torch.Tensor,
         encoder_hidden_states: torch.Tensor,
         attention_mask: torch.Tensor,
+        num_loops: int | None = None,
+        exit_loops: tuple[int, ...] = (),
     ) -> torch.Tensor:
+        n_loops = self.num_loops if num_loops is None else int(num_loops)
+        if n_loops < 1:
+            raise ValueError(f"num_loops must be >= 1, got {n_loops}")
+        exits = sorted({int(r) for r in exit_loops})
+        if any(not 1 <= r < n_loops for r in exits):
+            raise ValueError(f"exit_loops must lie in [1, {n_loops}), got {exits}")
+
         bsz, _, H, W = x.shape
         p = self.patch_size
         h_patches, w_patches = H // p, W // p
@@ -754,11 +902,22 @@ class SprintDualStreamDiT(DualStreamDiT):
         )
         text_tokens = torch.cat([time_token, text_tokens], dim=1)
 
+        act_dtype = image_tokens.dtype
+        cos = cos.to(act_dtype)
+        sin = sin.to(act_dtype)
+
         seq_text = text_tokens.shape[1]
         text_freqs = (cos[:, :seq_text], sin[:, :seq_text])
         image_freqs = (cos[:, seq_text:], sin[:, seq_text:])
 
+        dense_img_mask = torch.ones(
+            (bsz, image_tokens.shape[1]), dtype=torch.bool, device=x.device
+        )
+        attn_mask = torch.cat([dense_img_mask, text_mask], dim=1)[:, None, None, :]
+        text_mask_scale = text_mask[:, :, None].to(act_dtype)
+
         skips = []
+        collect_skips = len(self.out_blocks) > 0
         for block in self.in_blocks:
             image_tokens, text_tokens = block(
                 image_tokens,
@@ -766,15 +925,20 @@ class SprintDualStreamDiT(DualStreamDiT):
                 image_freqs,
                 text_freqs,
                 text_mask,
+                attn_mask=attn_mask,
+                text_mask_scale=text_mask_scale,
             )
-            skips.append((image_tokens, text_tokens))
+            if collect_skips:
+                skips.append((image_tokens, text_tokens))
 
-        mask_token_image_3d = self.mask_token_image.view(1, 1, -1)
-        mask_token_text_3d = self.mask_token_text.view(1, 1, -1)
+        mask_token_image_3d = self.mask_token_image.to(act_dtype).view(1, 1, -1)
+        mask_token_text_3d = self.mask_token_text.to(act_dtype).view(1, 1, -1)
 
         image_tokens_clone = image_tokens.clone()
         text_tokens_clone = text_tokens.clone()
         should_drop = self.training and (self.drop_ratio > 0.0)
+        image_ids_restore = None
+        text_ids_restore = None
 
         # Drop tokens based on targets
         if should_drop:
@@ -797,94 +961,111 @@ class SprintDualStreamDiT(DualStreamDiT):
                     text_ids_restore,
                 ) = self._drop_tokens(text_tokens, text_freqs)
                 text_mask_sparse = torch.gather(text_mask, dim=1, index=text_ids_keep)
+                text_mask_sparse_scale = text_mask_sparse[:, :, None].to(act_dtype)
             else:
                 text_tokens_sparse = text_tokens
                 text_freqs_sparse = text_freqs
                 text_mask_sparse = text_mask
+                text_mask_sparse_scale = text_mask_scale
+
+            sparse_img_mask = torch.ones(
+                (bsz, image_tokens_sparse.shape[1]),
+                dtype=torch.bool,
+                device=x.device,
+            )
+            attn_mask_sparse = torch.cat([sparse_img_mask, text_mask_sparse], dim=1)[
+                :, None, None, :
+            ]
         else:
             image_tokens_sparse = image_tokens
             image_freqs_sparse = image_freqs
             text_tokens_sparse = text_tokens
             text_freqs_sparse = text_freqs
             text_mask_sparse = text_mask
+            attn_mask_sparse = attn_mask
+            text_mask_sparse_scale = text_mask_scale
+
+        # Pre-unsqueeze RoPE head dim once for all blocks
+        image_freqs = (
+            image_freqs[0].unsqueeze(2),
+            image_freqs[1].unsqueeze(2),
+        )
+        text_freqs = (text_freqs[0].unsqueeze(2), text_freqs[1].unsqueeze(2))
+        image_freqs_sparse = (
+            image_freqs_sparse[0].unsqueeze(2),
+            image_freqs_sparse[1].unsqueeze(2),
+        )
+        text_freqs_sparse = (
+            text_freqs_sparse[0].unsqueeze(2),
+            text_freqs_sparse[1].unsqueeze(2),
+        )
 
         # Middle blocks
-        for block in self.mid_blocks:
-            image_tokens_sparse, text_tokens_sparse = block(
+        core_end = self.mid_pre + self.core
+        for idx in range(self.mid_pre):
+            image_tokens_sparse, text_tokens_sparse = self.mid_blocks[idx](
                 image_tokens_sparse,
                 text_tokens_sparse,
                 image_freqs_sparse,
                 text_freqs_sparse,
                 text_mask_sparse,
+                attn_mask=attn_mask_sparse,
+                text_mask_scale=text_mask_sparse_scale,
             )
 
-        # Restore sequences
-        if should_drop:
-            if self.drop_target in ["image", "both"]:
-                image_tokens = restore_full_sequence(
+        states = {}
+        for r in range(1, n_loops + 1):
+            for idx in range(self.mid_pre, core_end):
+                image_tokens_sparse, text_tokens_sparse = self.mid_blocks[idx](
                     image_tokens_sparse,
-                    image_ids_restore,
-                    mask_token_image_3d,
-                )
-            else:
-                image_tokens = image_tokens_sparse
-
-            if self.drop_target in ["text", "both"]:
-                text_tokens = restore_full_sequence(
                     text_tokens_sparse,
-                    text_ids_restore,
-                    mask_token_text_3d,
+                    image_freqs_sparse,
+                    text_freqs_sparse,
+                    text_mask_sparse,
+                    attn_mask=attn_mask_sparse,
+                    text_mask_scale=text_mask_sparse_scale,
                 )
-            else:
-                text_tokens = text_tokens_sparse
-        else:
-            image_tokens = image_tokens_sparse
-            text_tokens = text_tokens_sparse
+            if r in exits:
+                states[r] = (image_tokens_sparse, text_tokens_sparse)
 
-        # SPRINT Path-drop CFG mask (training only)
-        # TODO: implement pdg sampling
+        sample_mask = None
         if self.training and self.cfg_mask_prob > 0:
             sample_mask = (
                 torch.rand(bsz, device=image_tokens.device) < self.cfg_mask_prob
             )
-            if self.drop_target in ["image", "both"]:
-                mask_tokens_expanded = mask_token_image_3d.expand(
-                    bsz, image_tokens.shape[1], self.hidden_size
-                )
-                image_tokens = torch.where(
-                    sample_mask.unsqueeze(1).unsqueeze(2),
-                    mask_tokens_expanded,
-                    image_tokens,
-                )
-            if self.drop_target in ["text", "both"]:
-                mask_tokens_expanded = mask_token_text_3d.expand(
-                    bsz, text_tokens.shape[1], self.hidden_size
-                )
-                text_tokens = torch.where(
-                    sample_mask.unsqueeze(1).unsqueeze(2),
-                    mask_tokens_expanded,
-                    text_tokens,
-                )
 
-        # Residual Fusion
-        if self.residual_type == "concat_linear":
-            if self.drop_target in ["image", "both"]:
-                image_tokens = torch.cat([image_tokens, image_tokens_clone], dim=-1)
-                image_tokens = self.renoise_linear_image(image_tokens)
-            if self.drop_target in ["text", "both"]:
-                text_tokens = torch.cat([text_tokens, text_tokens_clone], dim=-1)
-                text_tokens = self.renoise_linear_text(text_tokens)
-
-        # Decoder blocks
-        for block in self.out_blocks:
-            skip_tensors = skips.pop() if skips else None
-            image_tokens, text_tokens = block(
-                image_tokens,
-                text_tokens,
-                image_freqs,
-                text_freqs,
-                text_mask,
-                skip=skip_tensors,
-            )
-
-        return self._decode_output(image_tokens, x, bsz, h_patches, w_patches, p, H, W)
+        decode_args = (
+            image_freqs_sparse,
+            text_freqs_sparse,
+            text_mask_sparse,
+            attn_mask_sparse,
+            text_mask_sparse_scale,
+            image_tokens_clone,
+            text_tokens_clone,
+            image_freqs,
+            text_freqs,
+            text_mask,
+            attn_mask,
+            text_mask_scale,
+            skips,
+            image_ids_restore,
+            text_ids_restore,
+            mask_token_image_3d,
+            mask_token_text_3d,
+            sample_mask,
+            x,
+            bsz,
+            h_patches,
+            w_patches,
+            p,
+            H,
+            W,
+        )
+        out = self._decode_state(image_tokens_sparse, text_tokens_sparse, *decode_args)
+        if not exits:
+            return out
+        decoded_exits = {
+            r: self._decode_state(states[r][0], states[r][1], *decode_args)
+            for r in exits
+        }
+        return out, decoded_exits

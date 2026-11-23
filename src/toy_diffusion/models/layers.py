@@ -72,6 +72,29 @@ def get_2d_rotary_pos_embed(embed_dim, h, w, device):
     return emb
 
 
+class MixedPrecisionRMSNorm(nn.RMSNorm):
+    """RMSNorm preserving low-precision activation dtype under autocast."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dtype in (torch.bfloat16, torch.float16):
+            w = self.weight.to(x.dtype) if self.weight is not None else None
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                return F.rms_norm(x, self.normalized_shape, w, self.eps)
+        return super().forward(x)
+
+
+class MixedPrecisionLayerNorm(nn.LayerNorm):
+    """LayerNorm preserving low-precision activation dtype under autocast."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dtype in (torch.bfloat16, torch.float16):
+            w = self.weight.to(x.dtype) if self.weight is not None else None
+            b = self.bias.to(x.dtype) if self.bias is not None else None
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                return F.layer_norm(x, self.normalized_shape, w, b, self.eps)
+        return super().forward(x)
+
+
 class SinusoidalPosEmb(nn.Module):
     def __init__(self, dim):
         super().__init__()
@@ -80,8 +103,8 @@ class SinusoidalPosEmb(nn.Module):
     def forward(self, x):
         device = x.device
         # scale t=1.0 input
-        if x.max() <= 1.001:
-            x = x * 1000.0
+        scale = torch.where(x.max() <= 1.001, 1000.0, 1.0)
+        x = x * scale
 
         half_dim = self.dim // 2
         emb = math.log(10000) / (half_dim - 1)
@@ -108,7 +131,7 @@ class TimeEmbeddings(nn.Module):
         half_dim = sinusoidal_dim // 2
 
         exponent = -math.log(max_period) * torch.arange(
-            start=0, end=half_dim, dtype=torch.float32, device="cuda"
+            start=0, end=half_dim, dtype=torch.float32
         )
         exponent = exponent / half_dim
 
@@ -134,8 +157,8 @@ class TimeEmbeddings(nn.Module):
         return emb
 
     def forward(self, timesteps: torch.Tensor, sample: torch.Tensor):
-        if timesteps.max() <= 1.001:
-            timesteps = timesteps * 1000.0
+        scale = torch.where(timesteps.max() <= 1.001, 1000.0, 1.0)
+        timesteps = timesteps * scale
 
         timesteps = timesteps.expand(sample.shape[0])
         sin_emb = self._get_sinusoidal_embeddings(timesteps)
@@ -420,8 +443,8 @@ class Attention(nn.Module):
         self.norm_q = None
         self.norm_k = None
         if qk_norm == "rms_norm":
-            self.norm_q = nn.RMSNorm(self.head_dim, eps=eps)
-            self.norm_k = nn.RMSNorm(self.head_dim, eps=eps)
+            self.norm_q = MixedPrecisionRMSNorm(self.head_dim, eps=eps)
+            self.norm_k = MixedPrecisionRMSNorm(self.head_dim, eps=eps)
 
         if self.use_flash_attention:
             self.forward = self.forward_flash_attention
@@ -651,9 +674,9 @@ class TransformerBlock(nn.Module):
 
         def get_norm(dim):
             if norm_type == "layer_norm":
-                return nn.LayerNorm(dim)
+                return MixedPrecisionLayerNorm(dim)
             elif norm_type == "rms_norm":
-                return nn.RMSNorm(dim)
+                return MixedPrecisionRMSNorm(dim)
             else:
                 raise ValueError(f"Unknown norm_type: {norm_type}")
 
@@ -708,7 +731,9 @@ class TransformerBlock(nn.Module):
         hidden_states_norm = self.norm3(hidden_states)
         if self.use_checkpointing:
             ff_out = torch.utils.checkpoint.checkpoint(
-                self.ff, hidden_states_norm, use_reentrant=True
+                self.ff,
+                hidden_states_norm,
+                use_reentrant=False,
             )
             hidden_states = hidden_states + ff_out
         else:
