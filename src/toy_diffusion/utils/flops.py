@@ -208,6 +208,8 @@ class DualStreamFlopEstimator(BaseFlopEstimator):
 
         f_patch = 2.0 * img_tokens * (m.in_channels * p * p) * d
         f_time = 2.0 * (256 * d + 2 * d * d)
+        f_depth = n_loops * 2.0 * (256 * d + d * d) if m.loop_mode == "lift" else 0.0
+        f_depth = 0.0
         f_ta_fwd, f_ta_rec = self._text_adapter_flops(text_len)
 
         core_blocks = [m.mid_block] if m.mid_block is not None else m.mid_blocks
@@ -219,6 +221,7 @@ class DualStreamFlopEstimator(BaseFlopEstimator):
         f_fwd = (
             f_patch
             + f_time
+            + f_depth
             + f_ta_fwd
             + f_in_fwd
             + n_loops * f_core_fwd

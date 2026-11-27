@@ -171,6 +171,7 @@ class SprintLuminaNextDit(LuminaNextDit):
             in_features=patch_size * patch_size * in_channels,
             out_features=hidden_size,
         )
+        self._initialize_patch_embed()
 
         # Timestep Embedder
         self.time_embedding = TimeEmbeddings(
@@ -585,6 +586,7 @@ class SprintDualStreamDiT(DualStreamDiT):
         self.x_embedder = nn.Conv2d(
             in_channels, hidden_size, kernel_size=patch_size, stride=patch_size
         )
+        self._initialize_patch_embed()
 
         # 2. Time Embedder (Used as a prepended token)
         self.time_embedding = TimeEmbeddings(sinusoidal_dim=256, output_dim=hidden_size)
@@ -629,6 +631,7 @@ class SprintDualStreamDiT(DualStreamDiT):
 
         # Middle blocks
         # long_skip dual stream has a mid block so layers+1
+        # TODO: add long skip connections
         mid_start_idx = current_layer_idx
         core_end = self.mid_pre + self.core
         self.mid_blocks = nn.ModuleList(

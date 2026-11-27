@@ -161,6 +161,9 @@ def get_model(config, device):
             loop_split=config.get("loop_split", None),
             use_xsa=config.get("use_xsa", None),
             checkpoint_attn=config.get("checkpoint_attn", None),
+            loop_mode=config.get("loop_mode", None),
+            use_long_skip=config.get("use_long_skip", None),
+            use_gated_attn=config.get("use_gated_attn", False),
         ).to(device)
 
         model = (
@@ -342,11 +345,16 @@ def get_schedule_loss(config, model, prediction_target, device):
             else model
         )
         num_loops = getattr(base_model, "num_loops", 1)
+        loop_mode = getattr(base_model, "loop_mode", config.get("loop_mode", None))
+
         use_deep_sup = config.get("deep_supervision", num_loops > 1)
         exit_weights = None
-        if num_loops > 1 and use_deep_sup:
+        if num_loops > 1 and loop_mode != "lift" and use_deep_sup:
             weighting = config.get("deep_supervision_weighting", "final_plus_mean")
-            exit_weights = deep_supervision_weights(num_loops, weighting)
+            weight_sum = config.get("ds_weight_sum", 2.0)
+            exit_weights = deep_supervision_weights(
+                num_loops, weighting, weight_sum=weight_sum
+            )
         loss_fn = GeneralDiffusionLoss(
             schedule=schedule,
             prediction_target=prediction_target,
@@ -360,6 +368,9 @@ def get_schedule_loss(config, model, prediction_target, device):
             use_cfm=config.get("use_cfm", False),
             noise_scale=config.get("noise_scale", 1.0),
             exit_weights=exit_weights,
+            loop_mode=loop_mode,
+            num_loops=num_loops,
+            prelude_loss_weight=config.get("prelude_loss_weight", 0.01),
         )
     return schedule, loss_fn, model
 

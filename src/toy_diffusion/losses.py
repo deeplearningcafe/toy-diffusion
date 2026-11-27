@@ -9,10 +9,12 @@ EXPONENTIAL_RATIO = 0.5
 
 
 def deep_supervision_weights(
-    num_loops: int, weighting: str = "final_plus_mean"
+    num_loops: int,
+    weighting: str = "final_plus_mean",
+    weight_sum: float = WEIGHT_SUM,
 ) -> list[float]:
     """
-    Computes loop-exit loss weights (w_1, ..., w_N) rescaled to WEIGHT_SUM.
+    Computes loop-exit loss weights (w_1, ..., w_N) rescaled to weight_sum.
     At N = 4 before rescaling:
         uniform:         [1, 1, 1, 1]
         final_plus_mean: [1/3, 1/3, 1/3, 1]
@@ -28,7 +30,7 @@ def deep_supervision_weights(
         raw = [EXPONENTIAL_RATIO ** (num_loops - r) for r in range(1, num_loops + 1)]
     else:
         raise ValueError(f"unknown deep supervision weighting: {weighting!r}")
-    scale = WEIGHT_SUM / sum(raw)
+    scale = weight_sum / sum(raw)
     return [w * scale for w in raw]
 
 
@@ -151,6 +153,9 @@ class GeneralDiffusionLoss(nn.Module):
         use_cfm: bool = False,
         noise_scale: float = 1.0,
         exit_weights: list[float] | None = None,
+        loop_mode: str | None = None,
+        num_loops: int = 1,
+        prelude_loss_weight: float = 0.01,
     ):
         super().__init__()
         self.schedule = schedule
@@ -166,6 +171,28 @@ class GeneralDiffusionLoss(nn.Module):
         if exit_weights is not None and len(exit_weights) < 2:
             raise ValueError("exit_weights needs at least two loop weights")
         self.exit_weights = list(exit_weights) if exit_weights is not None else None
+        self.num_loops = int(num_loops)
+        if self.num_loops < 1:
+            raise ValueError(f"num_loops must be >= 1, got {self.num_loops}")
+
+        # Infer 'ds' when loop args are given without an explicit loop_mode
+        if loop_mode is None:
+            has_loops = self.exit_weights is not None or self.num_loops > 1
+            self.loop_mode = "ds" if has_loops else "none"
+        else:
+            mode = str(loop_mode).lower()
+            self.loop_mode = "none" if mode == "dense" else mode
+        if self.loop_mode not in ("none", "ds", "lift"):
+            raise ValueError(
+                f"loop_mode must be 'none', 'ds', or 'lift', got {loop_mode!r}"
+            )
+        if self.loop_mode == "none" and (
+            self.exit_weights is not None or self.num_loops > 1
+        ):
+            raise ValueError(
+                "loop_mode='none' cannot be used with num_loops > 1 or exit_weights."
+            )
+        self.prelude_loss_weight = float(prelude_loss_weight)
 
         self.set_conditional(is_conditional)
 
@@ -173,30 +200,63 @@ class GeneralDiffusionLoss(nn.Module):
         self.conditional = conditional
         self.model_forward = self._forward_cond if conditional else self._forward_uncond
 
-    def _forward_cond(self, model, z_t, t, prompt, exit_loops=()):
+    def _forward_cond(
+        self,
+        model,
+        z_t,
+        t,
+        prompt,
+        exit_loops=(),
+        depth_coords: torch.Tensor | None = None,
+    ):
         text_cond, attention_mask = model["text_enc"](prompt)
+        kwargs = {}
         if exit_loops:
-            return model["unet"](
-                z_t,
-                t,
-                encoder_hidden_states=text_cond,
-                attention_mask=attention_mask,
-                exit_loops=exit_loops,
-            )
+            kwargs["exit_loops"] = exit_loops
+        if depth_coords is not None:
+            kwargs["depth_coords"] = depth_coords
         return model["unet"](
             z_t,
             t,
             encoder_hidden_states=text_cond,
             attention_mask=attention_mask,
+            **kwargs,
         )
 
-    def _forward_uncond(self, model, z_t, t, prompt, exit_loops=()):
+    def _forward_uncond(
+        self,
+        model,
+        z_t,
+        t,
+        prompt,
+        exit_loops=(),
+        depth_coords: torch.Tensor | None = None,
+    ):
         target_model = (
             model["unet"] if isinstance(model, (dict, nn.ModuleDict)) else model
         )
+        kwargs = {}
         if exit_loops:
-            return target_model(z_t, t, exit_loops=exit_loops)
-        return target_model(z_t, t)
+            kwargs["exit_loops"] = exit_loops
+        if depth_coords is not None:
+            kwargs["depth_coords"] = depth_coords
+        return target_model(z_t, t, **kwargs)
+
+    def _sample_depth_coords(
+        self, batch_size: int, device: torch.device
+    ) -> torch.Tensor:
+        """Samples sorted s_1 < ... < s_{K-1} in (0, 1) with s_K = 1."""
+        k = self.num_loops
+        if k == 1:
+            return torch.ones((batch_size, 1), device=device, dtype=torch.float32)
+        eps = 1e-6
+        s = torch.rand((batch_size, k - 1), device=device, dtype=torch.float64)
+        s, _ = torch.sort(s, dim=1)
+        span = 1.0 - k * eps
+        offsets = torch.arange(1, k, device=device, dtype=torch.float64) * eps
+        s = s * span + offsets[None, :]
+        ones = torch.ones((batch_size, 1), device=device, dtype=torch.float64)
+        return torch.cat([s, ones], dim=1).to(torch.float32)
 
     def _compute_ot_eps(self, data: torch.Tensor, eps: torch.Tensor):
         """Runs non-compilable Optimal Transport in eager mode."""
@@ -270,35 +330,31 @@ class GeneralDiffusionLoss(nn.Module):
 
         return x_pred, eps_pred, v_pred
 
-    def _compute_prediction_loss(
-        self,
-        raw_pred,
-        z_t,
-        data,
-        eps,
-        t,
-        alpha,
-        sigma,
-        d_alpha,
-        d_sigma,
-    ):
-        B = data.shape[0]
+    def _extract_loss_pred(
+        self, raw_pred, z_t, alpha, sigma, d_alpha, d_sigma
+    ) -> torch.Tensor:
         x_pred, eps_pred, v_pred = self._solve_linear_system(
             raw_pred, z_t, alpha, sigma, d_alpha, d_sigma
         )
-
         if self.loss_target == "x":
-            pred = x_pred
-            target = data
-        elif self.loss_target == "eps":
-            pred = eps_pred
-            target = eps
-        elif self.loss_target == "v":
-            pred = v_pred
-            target = d_alpha * data + d_sigma * eps
-        else:
-            raise ValueError(f"Unknown loss target: {self.loss_target}")
+            return x_pred
+        if self.loss_target == "eps":
+            return eps_pred
+        if self.loss_target == "v":
+            return v_pred
+        raise ValueError(f"Unknown loss target: {self.loss_target}")
 
+    def _resolve_target(self, data, eps, d_alpha, d_sigma) -> torch.Tensor:
+        if self.loss_target == "x":
+            return data
+        if self.loss_target == "eps":
+            return eps
+        if self.loss_target == "v":
+            return d_alpha * data + d_sigma * eps
+        raise ValueError(f"Unknown loss target: {self.loss_target}")
+
+    def _compute_loss_from_pred(self, pred, target, t, alpha, sigma) -> torch.Tensor:
+        B = pred.shape[0]
         loss = torch.nn.functional.mse_loss(
             pred.to(torch.float32), target.to(torch.float32), reduction="none"
         )
@@ -323,6 +379,22 @@ class GeneralDiffusionLoss(nn.Module):
 
         return torch.sum(loss) / B
 
+    def _compute_prediction_loss(
+        self,
+        raw_pred,
+        z_t,
+        data,
+        eps,
+        t,
+        alpha,
+        sigma,
+        d_alpha,
+        d_sigma,
+    ):
+        pred = self._extract_loss_pred(raw_pred, z_t, alpha, sigma, d_alpha, d_sigma)
+        target = self._resolve_target(data, eps, d_alpha, d_sigma)
+        return self._compute_loss_from_pred(pred, target, t, alpha, sigma)
+
     def _compiled_loss_step(self, model, data, eps, prompt):
         """Full compilable loss execution pass without graph breaks."""
         B = data.shape[0]
@@ -342,6 +414,39 @@ class GeneralDiffusionLoss(nn.Module):
             eps = eps + noise_perturb
 
         z_t = alpha * data + sigma * eps
+
+        if self.loop_mode == "lift":
+            target = self._resolve_target(data, eps, d_alpha, d_sigma)
+            depth_coords = self._sample_depth_coords(B, device)
+            exits = tuple(range(self.num_loops))
+            final_pred, exit_preds = self.model_forward(
+                model,
+                z_t,
+                t,
+                prompt,
+                exit_loops=exits,
+                depth_coords=depth_coords,
+            )
+            pred_0 = self._extract_loss_pred(
+                exit_preds[0], z_t, alpha, sigma, d_alpha, d_sigma
+            )
+            u0_det = pred_0.detach()
+            loss_pre = self._compute_loss_from_pred(pred_0, target, t, alpha, sigma)
+
+            loop_preds = [exit_preds[r] for r in range(1, self.num_loops)]
+            loop_preds.append(final_pred)
+            total_loop_loss = 0.0
+            for r, raw_r in enumerate(loop_preds):
+                s_r = depth_coords[:, r].view(-1, *([1] * (data.ndim - 1)))
+                target_r = (1.0 - s_r) * u0_det + s_r * target
+                pred_r = self._extract_loss_pred(
+                    raw_r, z_t, alpha, sigma, d_alpha, d_sigma
+                )
+                loss_r = self._compute_loss_from_pred(pred_r, target_r, t, alpha, sigma)
+                total_loop_loss = total_loop_loss + loss_r
+            return (
+                total_loop_loss / self.num_loops + self.prelude_loss_weight * loss_pre
+            )
 
         if self.exit_weights is None:
             raw_pred = self.model_forward(model, z_t, t, prompt)

@@ -68,6 +68,7 @@ class MMDiTAttention(nn.Module):
         eps: float = 1e-5,
         use_xsa: bool = False,
         update_text: bool = True,
+        use_gated_attn: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -75,6 +76,7 @@ class MMDiTAttention(nn.Module):
         self.head_dim = hidden_size // num_heads
         self.use_xsa = use_xsa
         self.update_text = update_text
+        self.use_gated_attn = use_gated_attn
 
         self.qkv_image = nn.Linear(hidden_size, 3 * hidden_size)
         self.qkv_text = nn.Linear(hidden_size, 3 * hidden_size)
@@ -84,6 +86,10 @@ class MMDiTAttention(nn.Module):
 
         self.proj_image = nn.Linear(hidden_size, hidden_size)
         self.proj_text = nn.Linear(hidden_size, hidden_size)
+        if self.use_gated_attn:
+            self.gate_image = nn.Linear(hidden_size, hidden_size)
+            if self.update_text:
+                self.gate_text = nn.Linear(hidden_size, hidden_size)
 
     def forward(
         self,
@@ -136,11 +142,16 @@ class MMDiTAttention(nn.Module):
             out = exclusive_self_attention(out, v)
         out = out.transpose(1, 2).reshape(bsz, image_len + text_len, self.hidden_size)
 
-        out_img = self.proj_image(out[:, :image_len])
+        attn_img = out[:, :image_len]
+        if self.use_gated_attn:
+            attn_img = attn_img * torch.sigmoid(self.gate_image(image_tokens))
+        out_img = self.proj_image(attn_img)
         if not self.update_text:
             return out_img, None
 
         out_txt = out[:, image_len:]
+        if self.use_gated_attn:
+            out_txt = out_txt * torch.sigmoid(self.gate_text(text_tokens))
         if text_mask_scale is None and text_mask is not None:
             text_mask_scale = text_mask[:, :, None].to(out.dtype)
         if text_mask_scale is not None:
@@ -160,15 +171,24 @@ class DualStreamDiTBlock(nn.Module):
         use_xsa: bool = False,
         checkpoint_attn: bool = False,
         update_text: bool = True,
+        residual_skip: bool = False,
+        use_gated_attn: bool = False,
     ) -> None:
         super().__init__()
         self.use_skip = use_skip
+        self.residual_skip = residual_skip
         self.use_checkpointing = use_checkpointing
         self.checkpoint_attn = checkpoint_attn
         self.update_text = update_text
         if use_skip:
             self.skip_linear_image = nn.Linear(2 * hidden_size, hidden_size)
             self.skip_linear_text = nn.Linear(2 * hidden_size, hidden_size)
+            if residual_skip:
+                # Zero-init so looped core preserves recurrence at step 0
+                nn.init.zeros_(self.skip_linear_image.weight)
+                nn.init.zeros_(self.skip_linear_image.bias)
+                nn.init.zeros_(self.skip_linear_text.weight)
+                nn.init.zeros_(self.skip_linear_text.bias)
 
         # Sandwich Norm
         self.norm1 = MixedPrecisionRMSNorm(hidden_size, eps=eps)
@@ -182,6 +202,7 @@ class DualStreamDiTBlock(nn.Module):
             eps=eps,
             use_xsa=use_xsa,
             update_text=update_text,
+            use_gated_attn=use_gated_attn,
         )
 
         hidden_features = int(2 / 3 * int(hidden_size * mlp_ratio))
@@ -207,12 +228,13 @@ class DualStreamDiTBlock(nn.Module):
         skip_image: torch.Tensor,
         skip_text: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encapsulates skip connection calculations to checkpoint them."""
-        img_out = self.skip_linear_image(torch.cat([image_tokens, skip_image], dim=-1))
+        img_skip = self.skip_linear_image(torch.cat([image_tokens, skip_image], dim=-1))
+        img_out = image_tokens + img_skip if self.residual_skip else img_skip
         # for last block
         if not self.update_text:
             return img_out, text_tokens
-        txt_out = self.skip_linear_text(torch.cat([text_tokens, skip_text], dim=-1))
+        txt_skip = self.skip_linear_text(torch.cat([text_tokens, skip_text], dim=-1))
+        txt_out = text_tokens + txt_skip if self.residual_skip else txt_skip
         return img_out, txt_out
 
     def _run_post_attn(
@@ -505,12 +527,34 @@ class DualStreamDiT(nn.Module):
         loop_split: tuple[int, int, int] | list[int] | None = None,
         use_xsa: bool | None = None,
         checkpoint_attn: bool | None = None,
+        loop_mode: str | None = None,
+        use_long_skip: bool | None = None,
+        use_gated_attn: bool = False,
     ) -> None:
         super().__init__()
         if num_loops < 1:
             raise ValueError(f"num_loops must be >= 1, got {num_loops}")
+        num_loops = int(num_loops)
+
+        if loop_mode is None:
+            self.loop_mode = "ds" if num_loops > 1 else "none"
+        else:
+            mode = str(loop_mode).lower()
+            self.loop_mode = "none" if mode == "dense" else mode
+        if self.loop_mode not in ("none", "ds", "lift"):
+            raise ValueError(
+                f"loop_mode must be 'none', 'ds', or 'lift', got {loop_mode!r}"
+            )
+        if self.loop_mode == "none" and num_loops > 1:
+            raise ValueError(f"loop_mode='none' requires num_loops=1, got {num_loops}")
+
         if loop_split is None:
-            pre, core, post = depth // 2, 1, depth // 2
+            if self.loop_mode == "lift":
+                pre = min(4, depth)
+                core = max(1, (depth - pre) // num_loops)
+                post = 0
+            else:
+                pre, core, post = depth // 2, 1, depth // 2
         else:
             if len(loop_split) != 3:
                 raise ValueError(f"loop_split must have 3 ints, got {loop_split}")
@@ -531,12 +575,24 @@ class DualStreamDiT(nn.Module):
         self.use_pixel_decoder = use_pixel_decoder
         self.num_loops = int(num_loops)
         self.loop_split = (pre, core, post)
+        self.use_gated_attn = bool(use_gated_attn)
+
+        if use_long_skip is None:
+            use_long_skip = post > 0
+        self.use_long_skip = bool(use_long_skip)
+        self.use_core_skip = self.use_long_skip and post == 0
+        if self.use_core_skip and (pre < 1 or core < pre):
+            raise ValueError(
+                "Core long skips (post=0) require 1 <= pre <= core, "
+                f"got loop_split={self.loop_split}"
+            )
+        self.core_skip_start = core - pre if self.use_core_skip else core
         if use_xsa is None:
-            use_xsa = self.num_loops > 1
+            use_xsa = self.num_loops > 1 and self.loop_mode == "ds"
         self.use_xsa = bool(use_xsa)
         # only used in the looped mid blocks
         if checkpoint_attn is None:
-            checkpoint_attn = self.num_loops > 1
+            checkpoint_attn = self.num_loops > 1 and self.loop_mode == "ds"
         self.checkpoint_attn = bool(checkpoint_attn)
 
         def should_checkpoint(layer_idx: int) -> bool:
@@ -589,6 +645,7 @@ class DualStreamDiT(nn.Module):
                     eps=eps,
                     use_checkpointing=should_checkpoint(in_start_idx + i),
                     checkpoint_attn=False,
+                    use_gated_attn=self.use_gated_attn,
                 )
                 for i in range(pre)
             ]
@@ -602,9 +659,12 @@ class DualStreamDiT(nn.Module):
                 num_heads,
                 mlp_ratio,
                 eps=eps,
+                use_skip=self.use_core_skip,
+                residual_skip=self.use_core_skip,
                 use_checkpointing=should_checkpoint(mid_start_idx),
                 use_xsa=self.use_xsa,
                 checkpoint_attn=self.checkpoint_attn,
+                use_gated_attn=self.use_gated_attn,
             )
             self.mid_blocks = None
         else:
@@ -616,9 +676,12 @@ class DualStreamDiT(nn.Module):
                         num_heads,
                         mlp_ratio,
                         eps=eps,
+                        use_skip=(self.use_core_skip and i >= self.core_skip_start),
+                        residual_skip=self.use_core_skip,
                         use_checkpointing=should_checkpoint(mid_start_idx + i),
                         use_xsa=self.use_xsa,
                         checkpoint_attn=self.checkpoint_attn,
+                        use_gated_attn=self.use_gated_attn,
                     )
                     for i in range(core)
                 ]
@@ -633,13 +696,14 @@ class DualStreamDiT(nn.Module):
                     num_heads,
                     mlp_ratio,
                     eps=eps,
-                    use_skip=(i <= pre),
+                    use_skip=(self.use_long_skip and i <= pre),
                     use_checkpointing=(
                         should_checkpoint(out_start_idx + i)
                         and (i < post or self.num_loops > 1)
                     ),
                     checkpoint_attn=False,
                     update_text=(i < post),
+                    use_gated_attn=self.use_gated_attn,
                 )
                 for i in range(1, post + 1)
             ]
@@ -661,6 +725,16 @@ class DualStreamDiT(nn.Module):
                 hidden_size, patch_size * patch_size * out_channels
             )
             self._zero_initialize_output()
+
+        if self.loop_mode == "lift":
+            self.loop_boundary_norm = MixedPrecisionRMSNorm(hidden_size, eps=eps)
+            self.depth_embedding = TimeEmbeddings(
+                sinusoidal_dim=256, output_dim=hidden_size
+            )
+            depth_linear = nn.Linear(hidden_size, hidden_size)
+            nn.init.zeros_(depth_linear.weight)
+            nn.init.zeros_(depth_linear.bias)
+            self.depth_proj = nn.Sequential(nn.SiLU(), depth_linear)
 
         # Freeze dead text path in the final decoder block (output is discarded)
         # if len(self.out_blocks) > 0:
@@ -825,13 +899,25 @@ class DualStreamDiT(nn.Module):
         attention_mask: torch.Tensor,
         num_loops: int | None = None,
         exit_loops: tuple[int, ...] = (),
+        depth_coords: torch.Tensor | None = None,
     ) -> torch.Tensor:
         n_loops = self.num_loops if num_loops is None else int(num_loops)
         if n_loops < 1:
             raise ValueError(f"num_loops must be >= 1, got {n_loops}")
+        if self.loop_mode == "none" and (
+            n_loops != 1 or exit_loops or depth_coords is not None
+        ):
+            raise ValueError(
+                "Dense DualStreamDiT (loop_mode='none') does not accept "
+                "num_loops != 1, exit_loops, or depth_coords."
+            )
+        is_lift = self.loop_mode == "lift"
+        min_exit = 0 if is_lift else 1
         exits = sorted({int(r) for r in exit_loops})
-        if any(not 1 <= r < n_loops for r in exits):
-            raise ValueError(f"exit_loops must lie in [1, {n_loops}), got {exits}")
+        if any(not min_exit <= r < n_loops for r in exits):
+            raise ValueError(
+                f"exit_loops must lie in [{min_exit}, {n_loops}), got {exits}"
+            )
 
         bsz, _, H, W = x.shape
         p = self.patch_size
@@ -890,7 +976,7 @@ class DualStreamDiT(nn.Module):
         text_mask_scale = text_mask[:, :, None].to(act_dtype)
 
         skips = []
-        collect_skips = len(self.out_blocks) > 0
+        collect_skips = self.use_long_skip
         for block in self.in_blocks:
             image_tokens, text_tokens = block(
                 image_tokens,
@@ -904,18 +990,48 @@ class DualStreamDiT(nn.Module):
             if collect_skips:
                 skips.append((image_tokens, text_tokens))
 
+        if is_lift:
+            h0_img, h0_txt = image_tokens, text_tokens
+            if depth_coords is None:
+                grid = torch.arange(
+                    1, n_loops + 1, device=x.device, dtype=torch.float32
+                ) / float(n_loops)
+                depth_coords = grid[None].expand(bsz, n_loops)
+            elif depth_coords.ndim == 1:
+                depth_coords = depth_coords[None].expand(bsz, n_loops)
+
         core_blocks = (
             [self.mid_block] if self.mid_block is not None else self.mid_blocks
         )
         states = {}
+        if is_lift and 0 in exits:
+            states[0] = (h0_img, h0_txt)
+
         for r in range(1, n_loops + 1):
-            for block in core_blocks:
+            if is_lift:
+                # Reinject prelude anchor h0 and condition on continuous s_r
+                image_tokens = self.loop_boundary_norm(image_tokens) + h0_img
+                text_tokens = self.loop_boundary_norm(text_tokens) + h0_txt
+                text_tokens = text_tokens * text_mask_scale
+                s_r = depth_coords[:, r - 1]
+                d_emb = self.depth_proj(self.depth_embedding(s_r, x))
+                d_emb = d_emb.unsqueeze(1)
+                text_tokens = torch.cat(
+                    [text_tokens[:, :1] + d_emb, text_tokens[:, 1:]],
+                    dim=1,
+                )
+
+            for idx, block in enumerate(core_blocks):
+                skip_tensors = (
+                    skips[-1 - (idx - self.core_skip_start)] if block.use_skip else None
+                )
                 image_tokens, text_tokens = block(
                     image_tokens,
                     text_tokens,
                     image_freqs,
                     text_freqs,
                     text_mask,
+                    skip=skip_tensors,
                     attn_mask=attn_mask,
                     text_mask_scale=text_mask_scale,
                 )

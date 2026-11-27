@@ -515,11 +515,11 @@ class ImageDataset(Dataset):
         else:
             path = self.img_paths[idx]
             entry, _ = self.load_entry(path)
-            data = entry[0]
             if self.conditional:
-                prompt = entry[1]
+                data, prompt = entry
                 tokens_tensor, attention_mask = self._create_attention_mask(prompt)
 
                 return data, tokens_tensor, attention_mask
 
-            return data
+            # [C, H, W] tensor
+            return entry

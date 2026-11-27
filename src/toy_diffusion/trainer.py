@@ -367,7 +367,12 @@ class Trainer:
             else self.model
         )
         exit_weights = getattr(self.loss_fn, "exit_weights", None)
-        n_exits = len(exit_weights) if exit_weights is not None else 1
+        if getattr(self.loss_fn, "loop_mode", "none") == "lift":
+            n_exits = getattr(self.loss_fn, "num_loops", 1) + 1
+        elif exit_weights is not None:
+            n_exits = len(exit_weights)
+        else:
+            n_exits = 1
         tracker = FlopTracker(
             self.flop_estimator,
             peak_tflops=self.peak_tflops,
