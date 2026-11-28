@@ -71,15 +71,12 @@ def _unwrap_eager(model, loss_fn=None):
     return eager, restore
 
 
-def _prepare_batch(batch, device, mark_dynamic=False):
+def _prepare_batch(batch, device):
     if isinstance(batch, (list, tuple)) and len(batch) == 3:
         x, prompt_tokens, prompt_mask = batch
         x = x.to(device, non_blocking=True).float()
         prompt_tokens = prompt_tokens.to(device, non_blocking=True)
         prompt_mask = prompt_mask.to(device, non_blocking=True)
-        if mark_dynamic:
-            torch._dynamo.maybe_mark_dynamic(prompt_tokens, 1)
-            torch._dynamo.maybe_mark_dynamic(prompt_mask, 1)
         return x, (prompt_tokens, prompt_mask)
     if isinstance(batch, (list, tuple)):
         return [b.to(device, non_blocking=True).float() for b in batch], None
@@ -316,7 +313,7 @@ def profile_train_trace(
             if i >= warmup_iters + profile_iters:
                 break
 
-            x, prompt = _prepare_batch(batch, device, mark_dynamic=args.compile)
+            x, prompt = _prepare_batch(batch, device)
             optimizer.zero_grad(set_to_none=True)
 
             if not args.compile:
@@ -380,7 +377,7 @@ def profile_train_memory_flops(
         if i >= warmup_iters + profile_iters:
             break
 
-        x, prompt = _prepare_batch(batch, device, mark_dynamic=args.compile)
+        x, prompt = _prepare_batch(batch, device)
         last_sample = (x, prompt)
 
         if device == "cuda":

@@ -100,6 +100,7 @@ class MMDiTAttention(nn.Module):
         text_mask: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         text_mask_scale: torch.Tensor | None = None,
+        joint_freqs: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         bsz, image_len, _ = image_tokens.shape
         text_len = text_tokens.shape[1]
@@ -112,19 +113,24 @@ class MMDiTAttention(nn.Module):
         q_image, k_image, v_image = project(self.qkv_image, image_tokens)
         q_text, k_text, v_text = project(self.qkv_text, text_tokens)
 
-        q_image, k_image = self.q_norm(q_image), self.k_norm(k_image)
-        q_text, k_text = self.q_norm(q_text), self.k_norm(k_text)
+        # Concat before QK-norm and RoPE to halve kernel launches
+        q = self.q_norm(torch.cat([q_image, q_text], dim=1))
+        k = self.k_norm(torch.cat([k_image, k_text], dim=1))
+        v = torch.cat([v_image, v_text], dim=1)
 
-        # Apply 3D RoPE
-        q_image = _apply_multimodal_rope(q_image, image_freqs)
-        k_image = _apply_multimodal_rope(k_image, image_freqs)
-        q_text = _apply_multimodal_rope(q_text, text_freqs)
-        k_text = _apply_multimodal_rope(k_text, text_freqs)
+        if joint_freqs is None and image_freqs is not None and text_freqs is not None:
+            joint_freqs = (
+                torch.cat([image_freqs[0], text_freqs[0]], dim=1),
+                torch.cat([image_freqs[1], text_freqs[1]], dim=1),
+            )
+        if joint_freqs is not None:
+            q = _apply_multimodal_rope(q, joint_freqs)
+            k = _apply_multimodal_rope(k, joint_freqs)
 
-        # Transpose for SDPA: [B, Heads, SeqLen, HeadDim]
-        q = torch.cat([q_image, q_text], dim=1).transpose(1, 2)
-        k = torch.cat([k_image, k_text], dim=1).transpose(1, 2)
-        v = torch.cat([v_image, v_text], dim=1).transpose(1, 2)
+        # Contiguous [B, Heads, SeqLen, HeadDim] layout for attention kernels
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
 
         if attn_mask is None and text_mask is not None:
             image_mask = torch.ones(
@@ -270,6 +276,7 @@ class DualStreamDiTBlock(nn.Module):
         text_mask_scale: torch.Tensor,
         skip_image: torch.Tensor = None,
         skip_text: torch.Tensor = None,
+        joint_freqs: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Runs full block so attention/RoPE/XSA activations are freed."""
         if self.use_skip and skip_image is not None:
@@ -284,6 +291,7 @@ class DualStreamDiTBlock(nn.Module):
             text_mask,
             attn_mask=attn_mask,
             text_mask_scale=text_mask_scale,
+            joint_freqs=joint_freqs,
         )
         return self._run_post_attn(image_tokens, text_tokens, image_attn, text_attn)
 
@@ -297,6 +305,7 @@ class DualStreamDiTBlock(nn.Module):
         skip: tuple[torch.Tensor, torch.Tensor] = None,
         attn_mask: torch.Tensor | None = None,
         text_mask_scale: torch.Tensor | None = None,
+        joint_freqs: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if text_mask is not None:
             if attn_mask is None:
@@ -324,6 +333,7 @@ class DualStreamDiTBlock(nn.Module):
                     text_mask_scale,
                     skip[0],
                     skip[1],
+                    joint_freqs,
                 )
             else:
                 image_tokens, text_tokens = self._checkpoint(
@@ -335,6 +345,9 @@ class DualStreamDiTBlock(nn.Module):
                     text_mask,
                     attn_mask,
                     text_mask_scale,
+                    None,
+                    None,
+                    joint_freqs,
                 )
         else:
             if self.use_skip and skip is not None:
@@ -354,6 +367,7 @@ class DualStreamDiTBlock(nn.Module):
                 text_mask,
                 attn_mask=attn_mask,
                 text_mask_scale=text_mask_scale,
+                joint_freqs=joint_freqs,
             )
 
             image_tokens, text_tokens = self._checkpoint(
@@ -831,6 +845,7 @@ class DualStreamDiT(nn.Module):
         p: int,
         H: int,
         W: int,
+        joint_freqs: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Decodes a loop state through post-loop blocks and output head."""
         # Read skips without mutating so all deep-supervision exits share them
@@ -845,6 +860,7 @@ class DualStreamDiT(nn.Module):
                 skip=skip_tensors,
                 attn_mask=attn_mask,
                 text_mask_scale=text_mask_scale,
+                joint_freqs=joint_freqs,
             )
         return self._decode_output(image_tokens, x, bsz, h_patches, w_patches, p, H, W)
 
@@ -934,10 +950,12 @@ class DualStreamDiT(nn.Module):
         text_mask = torch.cat([time_mask, attention_mask.bool()], dim=1)
 
         # 3D RoPE Frequencies
+        # Order [image, text] so (cos, sin) directly forms joint_freqs
         text_pos_ids, image_pos_ids = self._build_position_ids(
             text_mask, h_patches, w_patches
         )
-        all_pos_ids = torch.cat([text_pos_ids, image_pos_ids], dim=1)
+        seq_img = image_tokens.shape[1]
+        all_pos_ids = torch.cat([image_pos_ids, text_pos_ids], dim=1)
         cos, sin = self.rope_embedder(all_pos_ids)
 
         text_rotary_emb = None
@@ -949,7 +967,7 @@ class DualStreamDiT(nn.Module):
             sin_full = torch.cat([sin, sin], dim=-1)
             rotary_emb = torch.cat([cos_full, sin_full], dim=-1)
             # first token is time step
-            text_rotary_emb = rotary_emb[:, 1 : 1 + text_len]
+            text_rotary_emb = rotary_emb[:, seq_img + 1 : seq_img + 1 + text_len]
 
         # 3. Prepare Text Tokens
         text_tokens = self.text_adapter(
@@ -964,9 +982,9 @@ class DualStreamDiT(nn.Module):
         cos = cos.to(act_dtype).unsqueeze(2)
         sin = sin.to(act_dtype).unsqueeze(2)
 
-        seq_text = text_tokens.shape[1]
-        text_freqs = (cos[:, :seq_text], sin[:, :seq_text])
-        image_freqs = (cos[:, seq_text:], sin[:, seq_text:])
+        joint_freqs = (cos, sin)
+        image_freqs = (cos[:, :seq_img], sin[:, :seq_img])
+        text_freqs = (cos[:, seq_img:], sin[:, seq_img:])
 
         image_mask = torch.ones(
             (bsz, image_tokens.shape[1]), dtype=torch.bool, device=x.device
@@ -986,6 +1004,7 @@ class DualStreamDiT(nn.Module):
                 text_mask,
                 attn_mask=attn_mask,
                 text_mask_scale=text_mask_scale,
+                joint_freqs=joint_freqs,
             )
             if collect_skips:
                 skips.append((image_tokens, text_tokens))
@@ -1034,6 +1053,7 @@ class DualStreamDiT(nn.Module):
                     skip=skip_tensors,
                     attn_mask=attn_mask,
                     text_mask_scale=text_mask_scale,
+                    joint_freqs=joint_freqs,
                 )
             if r in exits:
                 states[r] = (image_tokens, text_tokens)
@@ -1054,6 +1074,7 @@ class DualStreamDiT(nn.Module):
             p,
             H,
             W,
+            joint_freqs,
         )
         if not exits:
             return out
@@ -1074,6 +1095,7 @@ class DualStreamDiT(nn.Module):
                 p,
                 H,
                 W,
+                joint_freqs,
             )
             for r in exits
         }

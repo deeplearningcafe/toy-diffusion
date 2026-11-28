@@ -305,9 +305,6 @@ class Trainer:
             x = x.to(self.device, non_blocking=True).float()
             prompt_tokens = prompt_tokens.to(self.device, non_blocking=True)
             prompt_mask = prompt_mask.to(self.device, non_blocking=True)
-            # Mark sequence length (dim 1) as dynamic for Dynamo
-            torch._dynamo.maybe_mark_dynamic(prompt_tokens, 1)
-            torch._dynamo.maybe_mark_dynamic(prompt_mask, 1)
 
             prompt = (prompt_tokens, prompt_mask)
         else:
